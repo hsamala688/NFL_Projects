@@ -81,6 +81,36 @@ jobs:
       - name: the pipeline modules import
         run: python ci/check_imports.py --pipeline
 
+      - name: no GPU libraries came along
+        # requirements-pipeline.txt asks for xgboost-cpu on Linux because plain
+        # xgboost declares nvidia-nccl there: a 336 MB GPU collective
+        # communications library that a CPU only job never calls. It was 44% of
+        # the image before the swap.
+        #
+        # This runs on Linux, so it is the only place the regression can be
+        # caught. nvidia-nccl is gated on platform_system == "Linux", which is
+        # why it stayed invisible in local measurement on macOS.
+        run: |
+          if pip list --format=freeze | grep -iE '^nvidia-'; then
+            echo "FAIL: an nvidia GPU package is installed in the pipeline set"
+            exit 1
+          fi
+          echo "ok: no nvidia packages"
+          pip list --format=freeze | grep -iE '^xgboost' || true
+
+      - name: xgboost still works without the GPU build
+        # The swap is only safe if the sklearn wrapper still constructs and
+        # scores, which is what serving/publish.py does on every run.
+        run: |
+          python - <<'EOF'
+          import xgboost as xgb, pandas as pd
+          m = xgb.XGBClassifier()
+          m.load_model("ml/xgb_model.json")
+          cols = m.get_booster().feature_names
+          p = m.predict_proba(pd.DataFrame([{c: 1.0 for c in cols}])[cols])[:, 1]
+          print(f"xgboost {xgb.__version__} scored a row: {float(p[0]):.6f}")
+          EOF
+
       - name: the app pins are NOT present
         # The point of the split. If these resolve, requirements-pipeline.txt
         # has quietly grown an app dependency and the image is carrying weight

@@ -17,7 +17,21 @@ polars==1.40.1
 duckdb==1.5.2
 pandas==3.0.3
 numpy==2.4.5
-xgboost==3.2.0
+# xgboost-cpu is the same import, published by the same project, with the GPU
+# algorithms and federated learning removed. The difference on Linux is large:
+# plain xgboost declares nvidia-nccl as a dependency there, which is a 336 MB
+# NVIDIA GPU collective communications library that a CPU only Cloud Run Job
+# will never call. Wheel sizes are 5.3 MB against 125.6 MB on top of that.
+#
+# The marker is necessary, not tidiness: xgboost-cpu publishes Linux x86_64 and
+# Windows wheels only, so a bare swap breaks installs on macOS. The container
+# and CI take the first line, a Mac takes the second.
+#
+# This was invisible in local measurement. nvidia-nccl is gated on
+# platform_system == "Linux", so every venv built on macOS omitted it silently
+# and only the Cloud Build log showed the 336 MB download.
+xgboost-cpu==3.2.0; sys_platform == "linux"
+xgboost==3.2.0; sys_platform != "linux"
 scikit-learn==1.8.0
 prefect==3.7.2
 dbt-core==1.11.11
