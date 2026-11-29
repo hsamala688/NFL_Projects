@@ -1,0 +1,13 @@
+# dbt profile for the container image.
+#
+# The repo has no profiles.yml: a developer's lives in ~/.dbt and carries an
+# absolute path to their own checkout (see profiles.yml.example). A container
+# has neither, so it gets its own profile with the one path that is always
+# correct inside the image.
+nfl_analytics:
+  outputs:
+    dev:
+      type: duckdb
+      path: /app/db/nfl.duckdb
+      threads: 4
+  target: dev
