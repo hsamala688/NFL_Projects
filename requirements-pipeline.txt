@@ -17,9 +17,34 @@ polars==1.40.1
 duckdb==1.5.2
 pandas==3.0.3
 numpy==2.4.5
-xgboost==3.2.0
+# xgboost-cpu is the same import, published by the same project, with the GPU
+# algorithms and federated learning removed. The difference on Linux is large:
+# plain xgboost declares nvidia-nccl as a dependency there, which is a 336 MB
+# NVIDIA GPU collective communications library that a CPU only Cloud Run Job
+# will never call. Wheel sizes are 5.3 MB against 125.6 MB on top of that.
+#
+# The marker is necessary, not tidiness: xgboost-cpu publishes Linux x86_64 and
+# Windows wheels only, so a bare swap breaks installs on macOS. The container
+# and CI take the first line, a Mac takes the second.
+#
+# This was invisible in local measurement. nvidia-nccl is gated on
+# platform_system == "Linux", so every venv built on macOS omitted it silently
+# and only the Cloud Build log showed the 336 MB download.
+xgboost-cpu==3.2.0; sys_platform == "linux"
+xgboost==3.2.0; sys_platform != "linux"
 scikit-learn==1.8.0
 prefect==3.7.2
+
+# A CONSTRAINT, not a dependency. Nothing in the pipeline imports fastapi, but
+# prefect requires it, and prefect 3.7.2 calls Body(..., min_items=1), which
+# newer fastapi removed. Left unpinned here, pip resolved fastapi to 0.165.0
+# and every flow run died with:
+#
+#   TypeError: Body() got an unexpected keyword argument 'min_items'
+#
+# requirements.txt pins the same version for the backend, so the full set
+# never saw this. The split changed the resolution, not the code.
+fastapi==0.136.3
 dbt-core==1.11.11
 dbt-duckdb==1.10.1
 google-cloud-storage==3.17.2
