@@ -24,6 +24,9 @@ from pathlib import Path
 
 from prefect import flow, task
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from ingestion.pull_pbp import current_season, default_seasons  # noqa: E402
+
 # Resolve the repo root relative to this file so paths work
 # regardless of where you invoke the script from
 REPO_ROOT = Path(__file__).parent.parent
@@ -94,10 +97,11 @@ def publish_task(bucket: str | None, out_dir: str | None):
 
 @flow(name="NFL Pipeline")
 def nfl_pipeline(
-    seasons: list[int] = [2025],
+    seasons: list[int] | None = None,
     bucket: str | None = None,
     out_dir: str | None = None,
 ):
+    seasons = seasons or default_seasons()
     pull_pbp_task(seasons)
     load_duckdb_task()
     dbt_run_task()
@@ -112,8 +116,12 @@ if __name__ == "__main__":
         "--seasons",
         nargs="+",
         type=int,
-        default=[2025],
-        help="Seasons to pull. Defaults to 2025.",
+        default=default_seasons(),
+        help=(
+            "Seasons to pull. Defaults to every season the marts cover, "
+            f"{default_seasons()[0]} through {current_season()}, recomputed "
+            "per run so no code changes each September."
+        ),
     )
     parser.add_argument(
         "--bucket",

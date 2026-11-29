@@ -64,6 +64,8 @@ RUN mkdir -p data/raw db .prefect
 # time because this image has no .git to read it from.
 ENTRYPOINT ["python", "flows/nfl_pipeline.py"]
 
-# Explicit rather than relying on the script's default, so the season this job
-# pulls is visible here and overridable with `--args` at deploy time.
-CMD ["--seasons", "2025"]
+# No CMD on purpose. The seasons default is computed at run time by
+# ingestion.pull_pbp.default_seasons(), so the job follows the calendar into
+# each new season without a rebuild. Pinning them here would freeze the range
+# at image build time, which is exactly the bug a weekly job would hide for a
+# year. Override with `--args` for a one off backfill.
