@@ -111,15 +111,24 @@ nfl_analytics:
 
 ### 3. Run the full pipeline
 
+Either run the stages by hand:
+
 ```bash
-# Pull raw data (1999 onward; 2006 is the model floor, where charted features like air_yards exist)
-python ingestion/pull_pbp.py --seasons 1999 2000 2001 2002 2003 2004 2005 2006 2007 2008 2009 2010 2011 2012 2013 2014 2015 2016 2017 2018 2019 2020 2021 2022 2023 2024 2025
+# Pull raw data. Defaults to 1999 through the current season, where 2006 is the
+# model floor, the first year charted features like air_yards exist.
+python ingestion/pull_pbp.py
 
 # Register DuckDB views
 python ingestion/load_duckdb.py
 
 # Run dbt models and tests
 cd nfl_analytics && dbt run && dbt test
+```
+
+or run all six stages through the flow, which is what the weekly job does:
+
+```bash
+python flows/nfl_pipeline.py --out-dir build/artifacts
 ```
 
 ### 4. Train the ML model
@@ -167,18 +176,101 @@ The data spans 27 seasons (1999 to 2025), 469,122 pass attempts. Two floors are 
 | `total_wpa` | Total Win Probability Added |
 
 ### Orchestration
-The Prefect flow at `flows/nfl_pipeline.py` wraps the full pipeline into four tasks:
+The Prefect flow at `flows/nfl_pipeline.py` wraps the full pipeline into six tasks:
 
 ```
-pull_pbp_task -> load_duckdb_task -> dbt_run_task -> dbt_test_task
+pull_pbp -> load_duckdb -> dbt_run -> dbt_test -> build_serving_db -> publish
+```
+
+The last two are the ones that make the pipeline produce something another
+service can consume. `build_serving_db` materializes the marts into
+`db/serving.duckdb` as real tables, which the agent needs because it connects
+with `enable_external_access=False` and cannot read parquet backed views.
+`publish` writes `stats.json` and `serving.duckdb` into Cloud Storage and then
+writes `latest/manifest.json` last, so a run is atomic from the consumer's
+point of view.
+
+It runs as a one shot command. A weekly job should not need a process alive for
+seven days to know what time it is, so the schedule lives in Cloud Scheduler.
+
+```bash
+# Everything, writing artifacts to a local directory
+python flows/nfl_pipeline.py --out-dir build/artifacts
+
+# Everything, publishing to Cloud Storage
+ARTIFACT_BUCKET=nfl-artifacts-973876955634 python flows/nfl_pipeline.py
+```
+
+Seasons default to 1999 through the current season, recomputed per run by
+`ingestion.pull_pbp.default_seasons()`, so nothing needs editing each
+September. The full range is deliberate rather than cautious:
+`ingestion/load_duckdb.py` registers views by globbing `data/raw`, so a run
+sees exactly the seasons it pulled, and a fresh container starts with that
+directory empty. Pass `--seasons` for a one off backfill.
+
+### Deploying the weekly job
+
+One time setup, run once per project:
+
+```bash
+gcloud services enable cloudbuild.googleapis.com
 ```
 
 ```bash
-# Manual run
-python flows/nfl_pipeline.py --run-now
+gcloud storage buckets create gs://nfl-artifacts-973876955634 --project=project-4deae3fb-b926-4774-984 --location=us-central1 --uniform-bucket-level-access --public-access-prevention
+```
 
-# Start scheduler (Tuesdays at 6am)
-python flows/nfl_pipeline.py
+```bash
+gcloud iam service-accounts create pipeline-runtime --display-name="Cloud Run Job runtime identity for the weekly NFL pipeline"
+```
+
+The pipeline gets write access to the one bucket, never project wide storage
+admin. The edge gets read only. Neither can change IAM.
+
+```bash
+gcloud storage buckets add-iam-policy-binding gs://nfl-artifacts-973876955634 --member=serviceAccount:pipeline-runtime@project-4deae3fb-b926-4774-984.iam.gserviceaccount.com --role=roles/storage.objectAdmin
+```
+
+```bash
+gcloud storage buckets add-iam-policy-binding gs://nfl-artifacts-973876955634 --member=serviceAccount:edge-runtime@project-4deae3fb-b926-4774-984.iam.gserviceaccount.com --role=roles/storage.objectViewer
+```
+
+Then the job itself. 8Gi because the run holds 28 seasons of play by play
+through dbt and XGBoost, and a run that exhausts memory wastes the whole
+466 MB pull. Cloud Run bills only while a job executes, and this workload sits
+inside the free tier either way, so the higher ceiling costs nothing.
+`GIT_SHA` is passed in because the image has no `.git` to read it from.
+
+```bash
+gcloud run jobs deploy nfl-pipeline --source . --region=us-central1 --service-account=pipeline-runtime@project-4deae3fb-b926-4774-984.iam.gserviceaccount.com --set-env-vars=ARTIFACT_BUCKET=nfl-artifacts-973876955634,GIT_SHA=$(git rev-parse --short HEAD) --memory=8Gi --cpu=2 --task-timeout=3600 --max-retries=1
+```
+
+```bash
+gcloud run jobs execute nfl-pipeline --region=us-central1 --wait
+```
+
+```bash
+gcloud storage ls -r gs://nfl-artifacts-973876955634
+```
+
+Only once a run has produced artifacts, put it on a schedule and point the edge
+at the bucket. Setting `ARTIFACT_BUCKET` on the edge before there is anything
+to read is harmless but pointless, since it keeps serving its built in fixture.
+
+```bash
+gcloud iam service-accounts create scheduler-invoker --display-name="Cloud Scheduler identity that triggers the weekly pipeline"
+```
+
+```bash
+gcloud run jobs add-iam-policy-binding nfl-pipeline --region=us-central1 --member=serviceAccount:scheduler-invoker@project-4deae3fb-b926-4774-984.iam.gserviceaccount.com --role=roles/run.invoker
+```
+
+```bash
+gcloud scheduler jobs create http nfl-pipeline-weekly --location=us-central1 --schedule="0 6 * * 2" --time-zone="America/Denver" --uri="https://us-central1-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/project-4deae3fb-b926-4774-984/jobs/nfl-pipeline:run" --http-method=POST --oauth-service-account-email=scheduler-invoker@project-4deae3fb-b926-4774-984.iam.gserviceaccount.com
+```
+
+```bash
+gcloud run services update haydenportfolio --region=us-central1 --update-env-vars=ARTIFACT_BUCKET=nfl-artifacts-973876955634
 ```
 
 ---
