@@ -71,7 +71,17 @@ REGULAR_SEASON_WEEKS = 18
 
 
 def git_sha() -> str:
-    """Short SHA of the commit that produced this run, or "unknown"."""
+    """
+    Short SHA of the commit that produced this run, or "unknown".
+
+    $GIT_SHA wins when set, because the container the Cloud Run Job builds has
+    no .git directory: the build context excludes it, so shelling out to git
+    there would make every published manifest claim "unknown" provenance. The
+    deploy passes the real SHA in instead.
+    """
+    env_sha = os.environ.get("GIT_SHA", "").strip()
+    if env_sha:
+        return env_sha
     try:
         out = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
