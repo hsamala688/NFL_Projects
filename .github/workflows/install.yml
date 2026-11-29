@@ -45,6 +45,23 @@ jobs:
       - name: every module imports
         run: python ci/check_imports.py
 
+      - name: a prefect flow actually runs
+        # Importing prefect is not enough. prefect.server.api loads only when a
+        # flow run starts an ephemeral API, so an incompatible fastapi passes
+        # every import check and then kills the job in Cloud Run. This three
+        # line flow is the cheapest thing that exercises that path.
+        run: |
+          python - <<'EOF'
+          from prefect import flow
+
+          @flow
+          def smoke():
+              return 1
+
+          assert smoke() == 1
+          print("prefect flow engine works")
+          EOF
+
       - name: the run left the tree clean
         # a module that writes a tracked file at import time would show up here.
         # ml/visualize.py does exactly that, which is why check_imports.py only
@@ -80,6 +97,23 @@ jobs:
 
       - name: the pipeline modules import
         run: python ci/check_imports.py --pipeline
+
+      - name: a prefect flow actually runs
+        # Importing prefect is not enough. prefect.server.api loads only when a
+        # flow run starts an ephemeral API, so an incompatible fastapi passes
+        # every import check and then kills the job in Cloud Run. This three
+        # line flow is the cheapest thing that exercises that path.
+        run: |
+          python - <<'EOF'
+          from prefect import flow
+
+          @flow
+          def smoke():
+              return 1
+
+          assert smoke() == 1
+          print("prefect flow engine works")
+          EOF
 
       - name: no GPU libraries came along
         # requirements-pipeline.txt asks for xgboost-cpu on Linux because plain
