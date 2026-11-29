@@ -69,13 +69,38 @@ COMPILE_ONLY = [
 SIDE_EFFECT_MODULES: list[str] = []
 
 
+# ── the subset the container image must be able to import ────────────────────
+# The Cloud Run Job's image installs requirements-pipeline.txt, not
+# requirements.txt. These are the only modules it runs, so these are the only
+# ones that have to import under the smaller pin set. Checking this separately
+# is what catches an import added to the pipeline that is satisfied locally by
+# an app dependency: without it the failure surfaces on a Tuesday morning in
+# Cloud Run instead of on the pull request.
+PIPELINE_MODULES = [
+    "ingestion.pull_pbp",
+    "ingestion.load_duckdb",
+    "serving.build_serving_db",
+    "serving.publish",
+    "ml.predict",
+    "flows.nfl_pipeline",
+]
+
+
 def main() -> int:
+    pipeline_only = "--pipeline" in sys.argv
+
     sys.path.insert(0, str(REPO_ROOT))
     os.chdir(REPO_ROOT)
     failures: list[tuple[str, str]] = []
 
-    to_import = IMPORT_MODULES + SIDE_EFFECT_MODULES
-    print(f"importing {len(to_import)} modules")
+    if pipeline_only:
+        to_import = list(PIPELINE_MODULES)
+        compile_only: list[str] = []
+        print(f"pipeline set: importing {len(to_import)} modules")
+    else:
+        to_import = IMPORT_MODULES + SIDE_EFFECT_MODULES
+        compile_only = list(COMPILE_ONLY)
+        print(f"importing {len(to_import)} modules")
     for name in to_import:
         try:
             importlib.import_module(name)
@@ -84,8 +109,8 @@ def main() -> int:
             print(f"  FAIL {name}: {type(e).__name__}: {e}")
             failures.append((name, f"{type(e).__name__}: {e}"))
 
-    print(f"\ncompiling {len(COMPILE_ONLY)} files")
-    for rel in COMPILE_ONLY:
+    print(f"\ncompiling {len(compile_only)} files")
+    for rel in compile_only:
         path = REPO_ROOT / rel
         try:
             py_compile.compile(str(path), doraise=True)
@@ -104,7 +129,7 @@ def main() -> int:
         )
         return 1
 
-    print(f"\nall {len(to_import)} imports and {len(COMPILE_ONLY)} compiles passed")
+    print(f"\nall {len(to_import)} imports and {len(compile_only)} compiles passed")
     return 0
 
 
