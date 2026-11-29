@@ -1,0 +1,25 @@
+# What the batch pipeline needs, and nothing else. The container image for the
+# Cloud Run Job installs this file rather than requirements.txt.
+#
+# requirements.txt includes this file, so a shared pin is edited in one place.
+#
+# The job's entry points import exactly: prefect (flows), nflreadpy (pull),
+# duckdb (load, serve, publish), pandas and xgboost (predict), and
+# google-cloud-storage (publish). dbt is invoked as a CLI, not imported.
+#
+# scikit-learn is here although nothing in the job imports it directly:
+# ml/predict.py uses xgb.XGBClassifier, and xgboost's sklearn wrapper raises
+# "sklearn needs to be installed in order to use this module" at construction
+# without it. Moving predict to the lower level Booster API would let this go.
+
+nflreadpy==0.1.5
+polars==1.40.1
+duckdb==1.5.2
+pandas==3.0.3
+numpy==2.4.5
+xgboost==3.2.0
+scikit-learn==1.8.0
+prefect==3.7.2
+dbt-core==1.11.11
+dbt-duckdb==1.10.1
+google-cloud-storage==3.17.2

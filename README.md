@@ -235,14 +235,40 @@ gcloud storage buckets add-iam-policy-binding gs://nfl-artifacts-973876955634 --
 gcloud storage buckets add-iam-policy-binding gs://nfl-artifacts-973876955634 --member=serviceAccount:edge-runtime@project-4deae3fb-b926-4774-984.iam.gserviceaccount.com --role=roles/storage.objectViewer
 ```
 
-Then the job itself. 8Gi because the run holds 28 seasons of play by play
-through dbt and XGBoost, and a run that exhausts memory wastes the whole
-466 MB pull. Cloud Run bills only while a job executes, and this workload sits
-inside the free tier either way, so the higher ceiling costs nothing.
-`GIT_SHA` is passed in because the image has no `.git` to read it from.
+Then build the image into the `portfolio` Artifact Registry repo. This is two
+commands rather than one on purpose. `gcloud run jobs deploy --source .` has no
+flag for choosing a repository: it creates and uses one called
+`cloud-run-source-deploy`, which sits outside the cleanup policy that keeps 5
+recent versions and deletes untagged ones after 7 days. At roughly 890 MB an
+image, an ungoverned repo is the one thing here that grows a bill quietly.
 
 ```bash
-gcloud run jobs deploy nfl-pipeline --source . --region=us-central1 --service-account=pipeline-runtime@project-4deae3fb-b926-4774-984.iam.gserviceaccount.com --set-env-vars=ARTIFACT_BUCKET=nfl-artifacts-973876955634,GIT_SHA=$(git rev-parse --short HEAD) --memory=8Gi --cpu=2 --task-timeout=3600 --max-retries=1
+gcloud builds submit --tag us-central1-docker.pkg.dev/project-4deae3fb-b926-4774-984/portfolio/nfl-pipeline:latest .
+```
+
+Deploy by digest rather than by tag. A tag is a moving pointer, so a revision
+built from a tag does not record which bytes it ran.
+
+```bash
+gcloud run jobs deploy nfl-pipeline --image us-central1-docker.pkg.dev/project-4deae3fb-b926-4774-984/portfolio/nfl-pipeline@$(gcloud artifacts docker images describe us-central1-docker.pkg.dev/project-4deae3fb-b926-4774-984/portfolio/nfl-pipeline:latest --format='value(image_summary.digest)') --region=us-central1 --service-account=pipeline-runtime@project-4deae3fb-b926-4774-984.iam.gserviceaccount.com --set-env-vars=ARTIFACT_BUCKET=nfl-artifacts-973876955634,GIT_SHA=$(git rev-parse --short HEAD) --memory=8Gi --cpu=2 --task-timeout=3600 --max-retries=1
+```
+
+8Gi because the run holds 28 seasons of play by play through dbt and XGBoost,
+and a run that exhausts memory wastes the whole 466 MB pull. Cloud Run bills
+only while a job executes, and this workload sits inside the Jobs free tier at
+either size, so the higher ceiling costs nothing. `GIT_SHA` is passed in because
+the image has no `.git` to read it from.
+
+The build runs as the Compute Engine default service account, which on a new
+project holds no roles at all. It needs two, and the first does not imply the
+second:
+
+```bash
+gcloud projects add-iam-policy-binding project-4deae3fb-b926-4774-984 --member=serviceAccount:973876955634-compute@developer.gserviceaccount.com --role=roles/cloudbuild.builds.builder
+```
+
+```bash
+gcloud projects add-iam-policy-binding project-4deae3fb-b926-4774-984 --member=serviceAccount:973876955634-compute@developer.gserviceaccount.com --role=roles/serviceusage.serviceUsageConsumer
 ```
 
 ```bash

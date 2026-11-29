@@ -7,9 +7,13 @@
 # ── build ─────────────────────────────────────────────────────────────────────
 FROM python:3.12-slim AS build
 
-# Every pin in requirements.txt has a manylinux wheel for cp312, so no compiler
-# is needed here. If that ever stops being true the build fails loudly rather
-# than silently falling back to a source build.
+# requirements-pipeline.txt rather than requirements.txt: the job never imports
+# streamlit, fastapi, plotly, matplotlib, google-adk or sqlglot, and leaving
+# them out takes site-packages from about 1.2 GB to 826 MB.
+#
+# Every pin in it has a manylinux wheel for cp312, so no compiler is needed
+# here. If that stops being true the build fails loudly rather than silently
+# falling back to a source build.
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
@@ -17,8 +21,8 @@ RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 # Copied alone so editing a .py file does not reinstall 21 packages.
-COPY requirements.txt ./
-RUN pip install -r requirements.txt
+COPY requirements-pipeline.txt ./
+RUN pip install -r requirements-pipeline.txt
 
 # ── runtime ───────────────────────────────────────────────────────────────────
 FROM python:3.12-slim
@@ -50,9 +54,11 @@ COPY ingestion/ ingestion/
 COPY nfl_analytics/ nfl_analytics/
 COPY serving/ serving/
 COPY ml/ ml/
-COPY agent/ agent/
-COPY src/ src/
 COPY flows/ flows/
+
+# agent/ and src/ are deliberately absent. Nothing the job runs imports them,
+# and agent/ needs google-adk, sqlglot and python-dotenv, which this image does
+# not install. Copying it in would ship code that cannot import.
 
 # ingestion writes data/raw, dbt writes db/nfl.duckdb, build_serving_db writes
 # db/serving.duckdb. All three are created by the run; they exist here so the
