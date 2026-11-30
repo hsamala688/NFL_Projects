@@ -206,6 +206,35 @@ def main() -> int:
         check("a later feature row does move", moved)
         check("no raw outcome among FEATURES", not (outcomes & set(fm.FEATURES)))
 
+        print("\nprojection rows satisfy the frozen contract")
+        # The fixture is too small to train a useful model, which does not
+        # matter: the contract is arithmetic on whatever the heads emit. This
+        # invariant is what caught the 2b float32 bug recurring, where
+        # predict() returned float32, np.round preserved the dtype, and
+        # proj_half serialized as 12.170000076293945 while breaking the
+        # identity by 1.9e-06.
+        model = fm.FantasyModel(fm.build_features(df), refit_every=1,
+                                full_outputs=True)
+        model.fit(df)
+        proj = model.project(bt.evaluable(df))
+        check("columns match the contract order",
+              list(proj.columns) == fm.CONTRACT_COLUMNS)
+        lhs = proj["proj_ppr"] - proj["proj_std"]
+        rhs = 2 * (proj["proj_half"] - proj["proj_std"])
+        worst = float((lhs - rhs).abs().max())
+        check("proj_ppr - proj_std is exactly twice proj_half - proj_std",
+              worst <= 1e-9, f"max diff {worst:.1e}")
+        check("implied receptions never negative", bool((lhs >= 0).all()))
+        check("proj_std <= proj_half <= proj_ppr",
+              bool(((proj["proj_std"] <= proj["proj_half"])
+                    & (proj["proj_half"] <= proj["proj_ppr"])).all()))
+        for column in ("proj_std", "proj_half", "proj_ppr", "floor", "ceiling"):
+            check(f"{column} is float64, not float32",
+                  proj[column].dtype == "float64", str(proj[column].dtype))
+        blob = __import__("json").dumps(proj.to_dict(orient="records"), default=float)
+        check("no float32 expansion in JSON", "0000000" not in blob)
+        check("no negative zero in JSON", "-0.0," not in blob and not blob.endswith("-0.0"))
+
     print()
     if failures:
         print(f"{len(failures)} check(s) failed")

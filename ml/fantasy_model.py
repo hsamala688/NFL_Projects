@@ -63,6 +63,14 @@ FEATURES = [
 
 TARGETS = {"half_ppr": bt.TARGET, "receptions": "receptions"}
 
+# The frozen fantasy_projections row shape, in the order
+# server/fixtures/stats.json uses, so a produced row diffs cleanly against the
+# fixture that documents the contract.
+CONTRACT_COLUMNS = [
+    "player", "player_id", "team", "opponent", "position",
+    "proj_std", "proj_half", "proj_ppr", "rank", "floor", "ceiling",
+]
+
 
 def _lagged(frame: pd.DataFrame, column: str, keys: list, window: int | None):
     """
@@ -237,13 +245,91 @@ class FantasyModel:
 
         self._fitted_at = reached
 
+    def _predict(self, head: str, X: pd.DataFrame) -> np.ndarray:
+        """
+        One head's predictions as float64.
+
+        The cast is the single place this module guards against the 2b bug:
+        predict() returns float32, rounding preserves the dtype, and a float32
+        that reaches JSON prints its full binary expansion. The same cast sits
+        at every other prediction site in this repo for the same reason.
+        """
+        # The + 0.0 normalizes negative zero. Rounding a tiny negative gives
+        # -0.0, which serializes as "-0.0" and renders as "-0" on a page, and
+        # IEEE makes -0.0 + 0.0 exactly +0.0. Genuine negatives are kept: a
+        # floor below zero is real, since interceptions and fumbles score
+        # negative, so clipping would be wrong.
+        return self._models[head].predict(X).astype("float64") + 0.0
+
     def predict(self, upcoming: pd.DataFrame) -> np.ndarray:
         X = self._rows(upcoming)
         # A player with no prior appearance has no form features. The
         # evaluability filter guarantees prior usage, so this is rare, and
         # XGBoost handles NaN natively rather than needing an imputed value
         # that would invent a history the player does not have.
-        return self._models["half_ppr"].predict(X)
+        return self._predict("half_ppr", X)
+
+    def project(self, upcoming: pd.DataFrame) -> pd.DataFrame:
+        """
+        Rows in the shape of the frozen `fantasy_projections` contract.
+
+        Needs full_outputs. Only proj_half and the interval come from models
+        directly; proj_std and proj_ppr are derived, because the three scoring
+        formats differ only by the reception multiplier and deriving them is
+        what makes the contract's arithmetic hold rather than approximately
+        hold.
+
+        Two details are load bearing.
+
+        Receptions are clipped at zero. Squared-error regression on a
+        non-negative count predicts negatives, measured at 2 of 114 rows on one
+        fold, and a negative reception count would put proj_std above
+        proj_half, which is incoherent rather than merely wrong.
+
+        Receptions are rounded to 1 decimal, not 2. The contract requires
+        proj_ppr - proj_std to be exactly twice proj_half - proj_std, and
+        rounding the three columns independently breaks that because the errors
+        do not cancel. With receptions at k/10, half of that is k/20, which
+        always has at most 2 decimals, so every derived column lands on a clean
+        2 decimal value and the identity survives rounding.
+        """
+        if not self.full_outputs:
+            raise ValueError("project() needs a model built with full_outputs=True")
+
+        X = self._rows(upcoming)
+        # float64 before rounding, and this is the 2b bug recurring rather than
+        # defensive habit. XGBoost predict() returns float32, np.round does not
+        # change the dtype, and float32 12.17 serializes into JSON as
+        # 12.170000076293945. It also broke the contract's own arithmetic by
+        # 1.9e-06, because float32 cannot represent those 2 decimal values. The
+        # invariant below caught it, which is what it was written for.
+        half = np.round(self._predict("half_ppr", X), 2)
+        receptions = np.round(np.clip(self._predict("receptions", X), 0, None), 1)
+
+        out = pd.DataFrame(
+            {
+                "player": upcoming["player_name"].to_numpy(),
+                "player_id": upcoming["player_id"].to_numpy(),
+                "team": upcoming["team"].to_numpy(),
+                "opponent": upcoming["opponent_team"].to_numpy(),
+                "position": upcoming["position"].to_numpy(),
+                "proj_std": np.round(half - 0.5 * receptions, 2),
+                "proj_half": half,
+                "proj_ppr": np.round(half + 0.5 * receptions, 2),
+                "floor": np.round(self._predict("floor", X), 2),
+                "ceiling": np.round(self._predict("ceiling", X), 2),
+            }
+        )
+        # Rank within position, 1 is best, on the half-PPR projection because
+        # that is the model's own target.
+        out["rank"] = (
+            out.groupby("position")["proj_half"]
+            .rank(ascending=False, method="first")
+            .astype(int)
+        )
+        # Column order matches server/fixtures/stats.json exactly, so a
+        # produced row can be diffed against the fixture that documents it.
+        return out[CONTRACT_COLUMNS]
 
 
 def main() -> None:
