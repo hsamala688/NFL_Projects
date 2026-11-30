@@ -33,6 +33,7 @@ IMPORT_MODULES = [
     "serving.publish",
     "ml.train",
     "ml.predict",
+    "ml.backtest",
     "agent.semantic_layer",
     "agent.tools",
     "agent.agent",
