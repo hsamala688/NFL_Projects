@@ -156,7 +156,11 @@ def main():
 
     # ── era-neutrality check ──────────────────────────────────────────────────
     print("\nEra-neutrality check (league-avg model_cpoe per season, should be near zero):")
-    df["completion_prob"] = xgb_model.predict_proba(df[feature_cols])[:, 1]
+    # float64 for consistency rather than correctness: this frame feeds a
+    # printed diagnostic and never reaches stats.json, so the float32 that
+    # predict_proba returns would not actually serialize wrong here. The cast
+    # is on every other prediction site, and this is the line someone copies.
+    df["completion_prob"] = xgb_model.predict_proba(df[feature_cols])[:, 1].astype("float64")
     df["model_cpoe"] = df[TARGET] - df["completion_prob"]
     era_check = df.groupby("season")["model_cpoe"].mean().mul(100).round(2)
     print(era_check.to_string())
