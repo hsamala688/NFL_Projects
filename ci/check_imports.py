@@ -35,6 +35,7 @@ IMPORT_MODULES = [
     "ml.train",
     "ml.predict",
     "ml.backtest",
+    "ml.fantasy_model",
     "agent.semantic_layer",
     "agent.tools",
     "agent.agent",
