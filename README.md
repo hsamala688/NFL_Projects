@@ -46,12 +46,13 @@ The project carries a thesis: raw completion percentage is misleading because qu
 NFL-Projects/
 ├── ingestion/
 │   ├── pull_pbp.py          # Pull PBP data from nflverse, write Parquet
+│   ├── pull_player_stats.py # Pull weekly player stats, write Parquet
 │   └── load_duckdb.py       # Register Parquet files as DuckDB views
 ├── nfl_analytics/           # dbt project
 │   └── models/
-│       ├── staging/         # stg_pbp.sql, clean & rename raw columns
+│       ├── staging/         # stg_pbp.sql, stg_player_stats.sql
 │       ├── intermediate/    # int_qb_plays.sql, per-play passing metrics
-│       └── marts/           # mart_qb_season.sql, QB season aggregates
+│       └── marts/           # mart_qb_season.sql, mart_player_week.sql
 ├── flows/
 │   └── nfl_pipeline.py      # Prefect orchestration flow
 ├── ml/
@@ -117,6 +118,7 @@ Either run the stages by hand:
 # Pull raw data. Defaults to 1999 through the current season, where 2006 is the
 # model floor, the first year charted features like air_yards exist.
 python ingestion/pull_pbp.py
+python ingestion/pull_player_stats.py
 
 # Register DuckDB views
 python ingestion/load_duckdb.py
@@ -125,7 +127,7 @@ python ingestion/load_duckdb.py
 cd nfl_analytics && dbt run && dbt test
 ```
 
-or run all six stages through the flow, which is what the weekly job does:
+or run all seven stages through the flow, which is what the weekly job does:
 
 ```bash
 python flows/nfl_pipeline.py --out-dir build/artifacts
@@ -161,6 +163,8 @@ The data spans 27 seasons (1999 to 2025), 469,122 pass attempts. Two floors are 
 **Intermediate (`int_qb_plays`).** Filters to regular-season passing plays, computes per-play metrics (EPA, air yards, CPOE, WPA), classifies plays into distance buckets (short, medium, long), and exposes all ML feature columns. One row per pass attempt.
 
 **Marts (`mart_qb_season`).** Aggregates to a QB season summary with a minimum 100-attempt threshold baked in.
+
+**Marts (`mart_player_week`).** One row per QB/RB/WR/TE per week, built from nflverse's weekly player stats rather than derived from play-by-play. Carries fantasy points in all three common scoring formats (`fpts_std`, `fpts_half_ppr`, `fpts_ppr`), which differ only by the per-reception multiplier, so ranking by a chosen format is a column lookup rather than runtime arithmetic. Regular season and postseason rows both present, distinguished by `season_type`.
 
 | Column | Description |
 |---|---|

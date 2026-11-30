@@ -1,7 +1,8 @@
 """
 The weekly pipeline, end to end.
 
-    pull -> load views -> dbt run -> dbt test -> build serving db -> publish
+    pull pbp + player stats -> load views -> dbt run -> dbt test
+        -> build serving db -> publish
 
 The last two stages are the point of the flow existing. Before they were
 wired in, the flow stopped at `dbt test` and the serving database the agent
@@ -42,6 +43,22 @@ def pull_pbp_task(seasons: list[int]):
     """Download play-by-play Parquet files for the given seasons."""
     _run(
         [sys.executable, "ingestion/pull_pbp.py", "--seasons", *[str(s) for s in seasons]],
+        REPO_ROOT,
+    )
+
+
+@task(name="Pull Weekly Player Stats")
+def pull_player_stats_task(seasons: list[int]):
+    """
+    Download weekly player stats Parquet files, the spine of mart_player_week.
+
+    Sequential with the pbp pull rather than concurrent. The two are
+    independent network work and would overlap happily, but Prefect would need
+    .submit() and a task runner to do it, and the weekly job has no deadline
+    worth that complexity. The concurrent fetcher belongs in the Go rewrite.
+    """
+    _run(
+        [sys.executable, "ingestion/pull_player_stats.py", "--seasons", *[str(s) for s in seasons]],
         REPO_ROOT,
     )
 
@@ -103,6 +120,7 @@ def nfl_pipeline(
 ):
     seasons = seasons or default_seasons()
     pull_pbp_task(seasons)
+    pull_player_stats_task(seasons)
     load_duckdb_task()
     dbt_run_task()
     dbt_test_task()

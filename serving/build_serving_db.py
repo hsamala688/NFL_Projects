@@ -12,7 +12,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DB = REPO_ROOT / "db" / "nfl.duckdb"
 SERVING_DB = REPO_ROOT / "db" / "serving.duckdb"
-VIEWS = ["mart_qb_season", "int_qb_plays"]
+VIEWS = ["mart_qb_season", "int_qb_plays", "mart_player_week"]
 
 
 def _sql_literal(value) -> str:
