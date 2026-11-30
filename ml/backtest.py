@@ -46,6 +46,37 @@ FIRST_EVAL_SEASON = 2015
 # nflverse archive begin 2020-10-16, which is partway through 2020.
 CONSENSUS_FIRST_SEASON = 2020
 
+# Everything predict() is allowed to see. An allowlist rather than a denylist,
+# because a column added to the mart later would otherwise silently become
+# available.
+#
+# Dropping the target alone is not enough, and the gap is not a time leak so
+# the walk-forward assertion never catches it. The mart row for the week being
+# predicted carries that week's own box score, and half-PPR is a deterministic
+# function of exactly those columns. A naive feature list of "everything except
+# the target" scored MAE 0.2551 and within-week Spearman 0.9867 against
+# consensus's 0.450 to 0.670, which is not a model, it is arithmetic on the
+# answer. The harness withholds the future; this withholds the present.
+#
+# It costs a legitimate model nothing. Features have to be derived from
+# history, and all a predictor needs from the row itself is who, where, when
+# and against whom. ecr stays because ConsensusRank reads it off the row and it
+# is verified pre-kickoff information, but a model must exclude it from its
+# features or it beats consensus by consulting consensus.
+PRE_KICKOFF_COLUMNS = [
+    "player_id",
+    "player_name",
+    "position",
+    "season",
+    "week",
+    "team",
+    "opponent_team",
+    "time_index",
+    "prior_usage_weeks",
+    "ecr",
+    "pre_kickoff",
+]
+
 
 def load_player_weeks(db_path: Path = DB_PATH) -> pd.DataFrame:
     """
@@ -198,9 +229,11 @@ def walk_forward(
             f"{history['time_index'].max()}"
         )
 
-        # Dropped, not merely undocumented. A predictor cannot read the answer
-        # it is being asked for if the column is not there.
-        asked = upcoming.drop(columns=[TARGET])
+        # Selected, not merely documented. A predictor cannot read the answer
+        # it is being asked for, nor the box score that determines it, if the
+        # columns are not there. Indexing by the allowlist rather than dropping
+        # the target also fails loudly if a name in it ever disappears.
+        asked = upcoming[PRE_KICKOFF_COLUMNS]
 
         for predictor in predictors:
             predictor.fit(history)
