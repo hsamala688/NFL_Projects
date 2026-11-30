@@ -145,6 +145,15 @@ def load_player_weeks(db_path: Path = DB_PATH) -> pd.DataFrame:
     finally:
         con.close()
     df = df.merge(consensus, on=["player_id", "season", "week"], how="left")
+    # Deterministic order, and this is not cosmetic. The query has no ORDER BY
+    # and DuckDB parallelizes the scan, so row order varied between processes:
+    # one run started at player 00-0000145 and the next at 00-0000166. Nothing
+    # downstream reorders it before a model sees it, so XGBoost's subsample
+    # drew a different subset each process and two fits of identical data with
+    # an identical seed produced models differing by up to 1.08 fantasy points
+    # per player. build_features sorts internally and so looked stable, which
+    # is what made this hard to see.
+    df = df.sort_values(["player_id", "season", "week"]).reset_index(drop=True)
     return add_time_index(df)
 
 

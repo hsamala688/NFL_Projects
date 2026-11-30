@@ -20,22 +20,28 @@ Only the first is fitted during a backtest. The other three cost three more
 fits per refit and contribute nothing to a ranking metric, so they are gated
 behind full_outputs and turned on when real projections are produced.
 
-Reproducibility, measured rather than assumed. Two runs inside one process are
-identical, with default threading and with n_jobs=1 alike. Two separate
-invocations can differ by up to 0.003 MAE and 0.001 Spearman, so the cause is
-process level and not thread level. n_jobs=1 was not shown to fix that and
-costs 2.1x, 34.7s against 16.2s, so it is not set: the variation is one to two
-orders of magnitude below every gap this module reports, and within-process
-determinism is what a regression check actually needs, since it does its own
-fits in one process and can therefore pin exact numbers.
+Reproducible, and it took a wrong answer to get there. Fits agreed within one
+process and differed between processes: 0.003 MAE in aggregate, but up to 1.08
+fantasy points per player, with only 47.5% of within-position ranks agreeing.
+Threaded histogram accumulation was the obvious suspect and was wrong, since
+n_jobs=1 changed nothing. The cause was ml/backtest.py's load_player_weeks
+returning rows in DuckDB's parallel scan order, the query having no ORDER BY,
+so subsample=0.8 drew a different 80% in each process. build_features sorts
+internally and therefore hashed identically every time it was checked, which is
+what hid it.
 
-Quote these figures to three decimals without implying the third is meaningful.
+With that order fixed, two separate invocations produce byte-identical
+artifacts at default threading, so these figures are repeatable rather than
+merely close.
 
 Run from the repo root:
     python ml/fantasy_model.py
     python ml/fantasy_model.py --first-eval-season 2024 --refit-every 4
 """
 import argparse
+import json
+import subprocess
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -49,6 +55,14 @@ import ml.backtest as bt
 FORM_WINDOWS = (3, 6)
 
 KEYS = ["player_id", "season", "week"]
+
+# Saved weights live in the repo and are committed, matching ml/xgb_model.json
+# which is tracked rather than ignored. That only stays cheap because the
+# retrain is seasonal: 1.51 MiB a year against a 23 MB .git is nothing, while a
+# weekly retrain would be about 78 MB a year and would quietly undo the Phase
+# 2d history purge.
+ARTIFACT_DIR = Path(__file__).resolve().parent / "fantasy"
+METADATA_FILE = "metadata.json"
 
 # Engineered features only. No raw outcome of the week being predicted appears
 # here, which is what makes precomputing the whole table safe.
@@ -192,6 +206,13 @@ class FantasyModel:
         self._fitted_at = None
 
     def _params(self, **extra) -> dict:
+        # No n_jobs here. Fits were irreproducible across processes and a
+        # threaded histogram was the obvious suspect, but n_jobs=1 changed
+        # nothing: the cause was load_player_weeks returning rows in DuckDB's
+        # parallel scan order, so subsample=0.8 drew a different 80% in each
+        # process. With that ordered, default threading produces
+        # byte-identical artifacts, so single-threading would have cost 2.1x
+        # for nothing.
         return dict(
             n_estimators=200,
             learning_rate=0.05,
@@ -260,6 +281,59 @@ class FantasyModel:
         # floor below zero is real, since interceptions and fumbles score
         # negative, so clipping would be wrong.
         return self._models[head].predict(X).astype("float64") + 0.0
+
+    def save(self, directory: Path = ARTIFACT_DIR) -> Path:
+        """
+        Write the four heads plus metadata that makes a projection traceable.
+
+        The metadata is not decoration. A projection published on the site has
+        to be attributable to the model that produced it, and the feature list
+        in particular is what load() checks: add a feature, load a seasonally
+        trained model, and the columns shift meaning while the predictions stay
+        plausible. That is the quietest failure available here.
+        """
+        if not self.full_outputs:
+            raise ValueError("save() needs a model built with full_outputs=True")
+        directory.mkdir(parents=True, exist_ok=True)
+
+        for head, model in self._models.items():
+            model.save_model(directory / f"{head}.json")
+
+        metadata = {
+            "features": FEATURES,
+            "heads": sorted(self._models),
+            "target": bt.TARGET,
+            "xgboost": xgb.__version__,
+            "trained_through_time_index": int(self._fitted_at),
+            "git_sha": _git_sha(),
+        }
+        (directory / METADATA_FILE).write_text(json.dumps(metadata, indent=2) + "\n")
+        return directory
+
+    @classmethod
+    def load(cls, features: pd.DataFrame, directory: Path = ARTIFACT_DIR):
+        """
+        Rebuild a model for prediction only, refusing a stale feature list.
+
+        The assert is the point. Weights are positional: head.predict(X) reads
+        columns in the order they were trained on, so a FEATURES change makes a
+        saved model silently wrong rather than loudly broken.
+        """
+        metadata = json.loads((directory / METADATA_FILE).read_text())
+        if metadata["features"] != FEATURES:
+            raise ValueError(
+                "saved model's feature list does not match FEATURES; retrain it.\n"
+                f"  saved:   {metadata['features']}\n"
+                f"  current: {FEATURES}"
+            )
+
+        model = cls(features, full_outputs=True)
+        for head in metadata["heads"]:
+            booster = xgb.XGBRegressor()
+            booster.load_model(directory / f"{head}.json")
+            model._models[head] = booster
+        model._fitted_at = metadata["trained_through_time_index"]
+        return model
 
     def predict(self, upcoming: pd.DataFrame) -> np.ndarray:
         X = self._rows(upcoming)
@@ -332,17 +406,40 @@ class FantasyModel:
         return out[CONTRACT_COLUMNS]
 
 
+def _git_sha() -> str:
+    """Short SHA, or "unknown". Mirrors serving/publish.py's own git_sha."""
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=Path(__file__).resolve().parent.parent,
+            capture_output=True, text=True, check=True,
+        )
+        return out.stdout.strip()
+    except Exception:
+        return "unknown"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     parser.add_argument("--first-eval-season", type=int, default=bt.FIRST_EVAL_SEASON)
     parser.add_argument("--refit-every", type=int, default=4,
                         help="Weeks between model refits. 1 refits every fold.")
+    parser.add_argument("--save", action="store_true",
+                        help="Fit on all history with every head and save the "
+                             "artifact, instead of running the backtest.")
     args = parser.parse_args()
 
     df = bt.load_player_weeks()
     features = build_features(df)
     print(f"player-weeks:  {len(df):,}")
     print(f"features built: {len(FEATURES)} columns, {len(features):,} rows")
+
+    if args.save:
+        model = FantasyModel(features, refit_every=1, full_outputs=True)
+        model.fit(df)
+        where = model.save()
+        print(f"saved {len(model._models)} heads to {where}")
+        return
 
     restricted = bt.consensus_evaluable(df)
     preds = bt.walk_forward(
