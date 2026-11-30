@@ -60,9 +60,10 @@ SCHEMA_VERSION = 1
 # against the real structure before a model exists.
 POSITIONS = ("QB", "RB", "WR", "TE")
 
-# Counted into the manifest for humans reading a run after the fact.
-# mart_player_week arrives in Phase 3 and should join this list then.
-COUNTED_RELATIONS = ("mart_qb_season", "int_qb_plays")
+# Counted into the manifest for humans reading a run after the fact. The edge
+# never reads this key, and its manifest struct has no field for it, so adding
+# a relation here is additive and does not touch schema_version.
+COUNTED_RELATIONS = ("mart_qb_season", "int_qb_plays", "mart_player_week")
 
 # The regular season has been 18 weeks since 2021, 17 before that. int_qb_plays
 # filters to season_type = 'REG', so no week above this ever appears in the

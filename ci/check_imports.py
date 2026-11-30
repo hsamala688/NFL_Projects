@@ -27,6 +27,7 @@ IMPORT_MODULES = [
     "src.loader",
     "src.visuals",
     "ingestion.pull_pbp",
+    "ingestion.pull_player_stats",
     "ingestion.load_duckdb",
     "serving.build_serving_db",
     "serving.publish",
@@ -78,6 +79,7 @@ SIDE_EFFECT_MODULES: list[str] = []
 # Cloud Run instead of on the pull request.
 PIPELINE_MODULES = [
     "ingestion.pull_pbp",
+    "ingestion.pull_player_stats",
     "ingestion.load_duckdb",
     "serving.build_serving_db",
     "serving.publish",

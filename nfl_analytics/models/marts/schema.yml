@@ -16,3 +16,47 @@ models:
       - name: season
         tests:
           - not_null
+
+  - name: mart_player_week
+    description: >
+      One row per QB/RB/WR/TE per week, with fantasy points in standard,
+      half-PPR and full-PPR scoring. Grain uniqueness is asserted by the
+      singular test tests/assert_player_week_grain.sql, and the relationship
+      between the three scoring columns by
+      tests/assert_scoring_formats_consistent.sql.
+    columns:
+      - name: player_id
+        description: "nflverse gsis id, the join key the portfolio contract expects"
+        tests:
+          - not_null
+      - name: season
+        tests:
+          - not_null
+      - name: week
+        tests:
+          - not_null
+      - name: position
+        description: "Restricted to the four fantasy skill positions"
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['QB', 'RB', 'WR', 'TE']
+      - name: season_type
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['REG', 'POST']
+      - name: fpts_std
+        description: "Standard scoring, 0 points per reception"
+        tests:
+          - not_null
+      - name: fpts_half_ppr
+        description: "Half-PPR, 0.5 points per reception"
+        tests:
+          - not_null
+      - name: fpts_ppr
+        description: "Full PPR, 1 point per reception"
+        tests:
+          - not_null

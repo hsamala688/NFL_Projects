@@ -7,3 +7,9 @@ sources:
     tables:
       - name: pbp
         description: "Unified play-by-play view across all seasons"
+      - name: player_stats
+        description: >
+          Unified weekly player stats across all seasons, one row per player
+          per game week. Already aggregated upstream by nflverse, including
+          fantasy_points and fantasy_points_ppr, so it is a sibling of pbp
+          rather than something derived from it.
