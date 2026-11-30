@@ -45,6 +45,22 @@ jobs:
       - name: every module imports
         run: python ci/check_imports.py
 
+      - name: the backtest guarantees hold
+        # Builds its own DuckDB fixture in a temp directory, so this runs with
+        # neither data/raw/ nor db/, both gitignored. It is here rather than in
+        # the pipeline job because the backtest is offline analysis, not a
+        # weekly job entry point.
+        #
+        # Guards two leaks found while building Phase 4, each of which would
+        # have surfaced as an excellent result rather than an error: a
+        # predictor reading the predicted week's own box score scored
+        # within-week Spearman 0.9867, and the usage window returned NULL
+        # instead of 0 and behaved only because NaN > 0 is false.
+        #
+        # Mutation tested. Reverting the allowlist to drop(columns=[TARGET]),
+        # or removing the coalesce from the window, each fail this step.
+        run: python ci/check_backtest.py
+
       - name: a prefect flow actually runs
         # Importing prefect is not enough. prefect.server.api loads only when a
         # flow run starts an ephemeral API, so an incompatible fastapi passes
