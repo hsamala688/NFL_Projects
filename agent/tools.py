@@ -35,22 +35,52 @@ def _validate(sql: str) -> None:
     if not isinstance(stmt, exp.Select):
         raise ValueError("Only SELECT statements are allowed.")
 
-    # CTE aliases are not real tables, so remove them before the whitelist check.
-    cte_names = {cte.alias_or_name for cte in stmt.find_all(exp.CTE)}
-
-    # Explicitly reject table functions (read_csv, read_parquet, glob, etc.).
+    # Explicitly reject table functions (read_csv, read_parquet, query, etc.).
     # Belt-and-suspenders on top of the engine sandbox.
     for t in stmt.find_all(exp.Table):
-        if t.alias_or_name not in cte_names and isinstance(t.this, exp.Func):
+        if isinstance(t.this, exp.Func):
             raise ValueError(
                 f"FROM clause may not use table functions such as read_csv or read_parquet. "
                 f"Only {sorted(_VIEWS)} are permitted."
             )
 
-    referenced = {t.name for t in stmt.find_all(exp.Table)} - cte_names
-    illegal = referenced - _VIEWS
+    # A name counts as a CTE only where that CTE is actually in scope. A flat
+    # set of every CTE name in the query let a CTE declared in one subquery
+    # launder a real, off-whitelist table of the same name in another part of
+    # the query, e.g. SELECT * FROM stg_pbp, (WITH stg_pbp AS (...) ...).
+    illegal = {
+        t.name for t in stmt.find_all(exp.Table)
+        if t.name not in _VIEWS and t.name not in _ctes_in_scope(t)
+    }
     if illegal:
         raise ValueError(f"Query references tables outside the whitelist: {sorted(illegal)}")
+
+
+def _ctes_in_scope(node: exp.Expression) -> set[str]:
+    """
+    CTE names a table reference at `node` can resolve to, following DuckDB.
+
+    Walks up the tree. A WITH on an enclosing query makes all of its CTEs
+    visible to that query's body. Inside a CTE's own definition only the CTEs
+    declared BEFORE it are visible (plus itself under RECURSIVE): a later CTE
+    of the same name does not shadow a real table there, DuckDB reads the
+    real table.
+    """
+    names: set[str] = set()
+    child, parent = node, node.parent
+    while parent is not None:
+        if isinstance(parent, exp.With):
+            ctes = parent.expressions
+            idx = next((i for i, c in enumerate(ctes) if c is child), None)
+            if idx is not None:
+                visible = ctes[: idx + 1] if parent.args.get("recursive") else ctes[:idx]
+                names |= {c.alias_or_name for c in visible}
+        else:
+            with_ = parent.args.get("with_") or parent.args.get("with")
+            if isinstance(with_, exp.With) and with_ is not child:
+                names |= {c.alias_or_name for c in with_.expressions}
+        child, parent = parent, parent.parent
+    return names
 
 
 def query_marts(sql: str) -> dict:
