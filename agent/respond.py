@@ -35,7 +35,15 @@ class AnalystResponse(BaseModel):
     caveats: str
 
 
-async def ask_async(question: str) -> AnalystResponse:
+async def ask_with_usage(question: str) -> tuple[AnalystResponse, dict[str, int]]:
+    """
+    Run the agent once and return the response plus its token usage.
+
+    Usage is returned beside the response rather than inside it because
+    AnalystResponse is the public shape backend/main.py serves, and token
+    counts are an operator's number, not a reader's. The eval reads them
+    from here so it measures this exact code path rather than a copy of it.
+    """
     from agent.agent import root_agent
 
     runner = InMemoryRunner(agent=root_agent, app_name="nfl_analyst")
@@ -52,12 +60,24 @@ async def ask_async(question: str) -> AnalystResponse:
     tool_calls: list[ToolCallRecord] = []
     evidence: list[EvidenceRow] = []
     raw_answer = ""
+    # One usage_metadata per model call. Thought tokens are billed as output,
+    # so they count toward output_tokens even though flash-lite rarely uses
+    # them.
+    usage = {"model_calls": 0, "prompt_tokens": 0, "output_tokens": 0}
 
     async for event in runner.run_async(
         user_id="cli",
         session_id=session.id,
         new_message=message,
     ):
+        um = event.usage_metadata
+        if um:
+            usage["model_calls"] += 1
+            usage["prompt_tokens"] += um.prompt_token_count or 0
+            usage["output_tokens"] += (um.candidates_token_count or 0) + (
+                um.thoughts_token_count or 0
+            )
+
         for fc in event.get_function_calls():
             args = fc.args or {}
             call_id = fc.id or f"{fc.name}_{len(pending_calls)}"
@@ -100,13 +120,19 @@ async def ask_async(question: str) -> AnalystResponse:
 
     answer, confidence, caveats = _parse_response(raw_answer.strip())
 
-    return AnalystResponse(
+    response = AnalystResponse(
         answer=answer,
         evidence=evidence,
         tool_calls=tool_calls,
         confidence=confidence,
         caveats=caveats,
     )
+    return response, usage
+
+
+async def ask_async(question: str) -> AnalystResponse:
+    response, _ = await ask_with_usage(question)
+    return response
 
 
 def _parse_response(text: str) -> tuple[str, str, str]:
