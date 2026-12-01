@@ -35,6 +35,28 @@ class AnalystResponse(BaseModel):
     caveats: str
 
 
+def _evidence_for(tool_name: str, args: dict, result: Any) -> EvidenceRow | None:
+    """
+    Evidence is any successful tool result that carries rows, whatever the tool.
+
+    This used to name query_marts and run_cpoe one by one, which is how a
+    third tool would have shipped answers with empty evidence. A pure function
+    so it can be tested without running the agent.
+    """
+    if not isinstance(result, dict) or result.get("status") != "success" or "rows" not in result:
+        return None
+    if tool_name == "query_marts":
+        query = args.get("sql", "")
+    else:
+        rendered = ", ".join(f"{k}={v!r}" for k, v in sorted(args.items()))
+        query = f"{tool_name}({rendered})"
+        # rank_fantasy answers from actuals or from projections, and the
+        # evidence has to say which, or a projection reads as a result.
+        if "source" in result:
+            query += f" -> {result['source']}, {result.get('season')} week {result.get('week')}"
+    return EvidenceRow(tool=tool_name, query=query, rows=result["rows"])
+
+
 async def ask_with_usage(question: str) -> tuple[AnalystResponse, dict[str, int]]:
     """
     Run the agent once and return the response plus its token usage.
@@ -93,25 +115,16 @@ async def ask_with_usage(question: str) -> tuple[AnalystResponse, dict[str, int]
                 tool_name = fr.name
                 args = {}
 
-            if tool_name == "query_marts" and result.get("status") == "success":
-                evidence.append(EvidenceRow(
-                    tool="query_marts",
-                    query=args.get("sql", ""),
-                    rows=result.get("rows", []),
-                ))
-
-            elif tool_name == "run_cpoe" and result.get("status") == "success":
-                season = args.get("season", "")
-                play_count = result.get("play_count")
-                evidence.append(EvidenceRow(
-                    tool="run_cpoe",
-                    query=f"run_cpoe(season={season})",
-                    rows=result.get("rows", []),
-                ))
-                for tc in reversed(tool_calls):
-                    if tc.tool == "run_cpoe" and tc.inputs == args:
-                        tc.play_count = play_count
-                        break
+            ev = _evidence_for(tool_name, args, result)
+            if ev is not None:
+                evidence.append(ev)
+                # run_cpoe also reports how many plays it scored, which belongs
+                # on the call record rather than in the evidence rows.
+                if "play_count" in result:
+                    for tc in reversed(tool_calls):
+                        if tc.tool == tool_name and tc.inputs == args:
+                            tc.play_count = result["play_count"]
+                            break
 
         if event.is_final_response() and event.content:
             for part in event.content.parts or []:

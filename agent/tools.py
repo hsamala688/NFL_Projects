@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 import logging
 import duckdb
 import sqlglot
@@ -181,4 +182,151 @@ def run_cpoe(season: int = 2025) -> dict:
         import traceback, sys
         print(f"run_cpoe ERROR season={season}: {e}\n{traceback.format_exc()}", file=sys.stderr, flush=True)
         logger.exception("run_cpoe failed for season %s", season)
+        return {"status": "error", "error_message": str(e)}
+
+# ── rank_fantasy ─────────────────────────────────────────────────────────────
+# A typed alternative to writing SQL for the most common fantasy question.
+# The model fills a few slots instead of composing a query, so it cannot be
+# malformed in the ways text-to-SQL can (PLAN.md Phase 5, item 4).
+
+POSITIONS = ("QB", "RB", "WR", "TE")
+SCORING = ("std", "half", "ppr")
+MAX_LIMIT = 30
+_ACTUAL_COLUMN = {"std": "fpts_std", "half": "fpts_half_ppr", "ppr": "fpts_ppr"}
+_PROJECTED_COLUMN = {"std": "proj_std", "half": "proj_half", "ppr": "proj_ppr"}
+
+
+def _as_int(value, name: str) -> int:
+    """Accept 13, 13.0 or "13" from the model; refuse 13.5."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a whole number, got {value!r}.")
+    if number != int(number):
+        raise ValueError(f"{name} must be a whole number, got {value!r}.")
+    return int(number)
+
+
+def _projection_week(con) -> tuple[int, int] | None:
+    """
+    The (season, week) fantasy_projection covers, or None without the table.
+
+    The table states which week it projects, so the upcoming week is read
+    here rather than derived from the calendar a second time. A database
+    from before the table existed still serves played weeks.
+    """
+    try:
+        weeks = con.execute("SELECT DISTINCT season, week FROM fantasy_projection").fetchall()
+    except duckdb.CatalogException:
+        return None
+    return weeks[0] if len(weeks) == 1 else None
+
+
+def rank_fantasy(
+    position: Literal["QB", "RB", "WR", "TE"],
+    week: int,
+    scoring: Literal["std", "half", "ppr"] = "half",
+    season: int | None = None,
+    limit: int = 12,
+) -> dict:
+    """
+    Rank fantasy players at one position for one week, played or upcoming.
+
+    Use this for any question that ranks players, or asks for the top ones,
+    at a single position in a single week. It needs no SQL.
+
+    position: QB, RB, WR or TE. scoring: std, half or ppr, default half.
+    season defaults to the current season. limit: how many players, 1 to 30.
+
+    A week already played returns actual fantasy points. The upcoming week
+    returns the model's projections, with floor and ceiling. The source field
+    says which, "actual" or "projection". A projection is not a result: never
+    report one as points a player scored. Any other week returns an error
+    naming the weeks that work. Regular season only.
+
+    Returns status, source, season, week, position, scoring, and rows of rank,
+    player, player_id, team, opponent and points (plus floor and ceiling for a
+    projection), or an error message.
+    """
+    try:
+        position = str(position).strip().upper()
+        if position not in POSITIONS:
+            raise ValueError(f"position must be one of {', '.join(POSITIONS)}, got {position!r}.")
+        scoring = str(scoring).strip().lower()
+        if scoring not in SCORING:
+            raise ValueError(f"scoring must be one of {', '.join(SCORING)}, got {scoring!r}.")
+        week = _as_int(week, "week")
+        limit = _as_int(limit, "limit")
+        if not 1 <= limit <= MAX_LIMIT:
+            raise ValueError(f"limit must be from 1 to {MAX_LIMIT}, got {limit}.")
+
+        with duckdb.connect(str(_DB_PATH), read_only=True, config={"enable_external_access": False}) as con:
+            projected = _projection_week(con)
+            latest = con.execute("SELECT max(season) FROM mart_player_week").fetchone()[0]
+            if season is None:
+                season = max(s for s in (latest, projected and projected[0]) if s is not None)
+            season = _as_int(season, "season")
+
+            # season_type, never the week number: regular seasons ran 17
+            # weeks before 2021, so week 18 is a playoff week in those years.
+            types = {
+                t for (t,) in con.execute(
+                    "SELECT DISTINCT season_type FROM mart_player_week WHERE season = ? AND week = ?",
+                    [season, week],
+                ).fetchall()
+            }
+            if "REG" in types:
+                source = "actual"
+                column = _ACTUAL_COLUMN[scoring]
+                rows = con.execute(
+                    f"SELECT player_name AS player, player_id, team, opponent_team AS opponent, "
+                    f"{column} AS points FROM mart_player_week "
+                    f"WHERE season = ? AND week = ? AND season_type = 'REG' AND position = ? "
+                    f"ORDER BY points DESC, player_id LIMIT ?",
+                    [season, week, position, limit],
+                ).fetchall()
+                names = ["player", "player_id", "team", "opponent", "points"]
+            elif projected == (season, week):
+                source = "projection"
+                # Ordered by the scoring asked for, not the stored rank, which
+                # follows proj_half and disagrees with proj_ppr on many rows.
+                column = _PROJECTED_COLUMN[scoring]
+                rows = con.execute(
+                    f"SELECT player, player_id, team, opponent, {column} AS points, floor, ceiling "
+                    f"FROM fantasy_projection WHERE season = ? AND week = ? AND position = ? "
+                    f"ORDER BY points DESC, player_id LIMIT ?",
+                    [season, week, position, limit],
+                ).fetchall()
+                names = ["player", "player_id", "team", "opponent", "points", "floor", "ceiling"]
+            elif "POST" in types:
+                raise ValueError(
+                    f"{season} week {week} is a playoff week. rank_fantasy covers the regular season only."
+                )
+            else:
+                played = con.execute(
+                    "SELECT min(week), max(week) FROM mart_player_week WHERE season = ? AND season_type = 'REG'",
+                    [season],
+                ).fetchone()
+                have = (f"Played regular season weeks in {season}: {played[0]} to {played[1]}."
+                        if played[0] is not None else f"No played regular season weeks in {season}.")
+                proj = (f" Projections exist for {projected[0]} week {projected[1]}."
+                        if projected else " No projections are available.")
+                raise ValueError(f"No fantasy data for {season} week {week}. {have}{proj}")
+
+        result = {
+            "status": "success",
+            "source": source,
+            "season": season,
+            "week": week,
+            "position": position,
+            "scoring": scoring,
+            "rows": [{"rank": i + 1, **dict(zip(names, row))} for i, row in enumerate(rows)],
+        }
+        if source == "projection" and scoring != "half":
+            result["note"] = (
+                "floor and ceiling are half PPR points whatever the scoring; "
+                "points uses the scoring asked for."
+            )
+        return result
+    except Exception as e:
         return {"status": "error", "error_message": str(e)}
