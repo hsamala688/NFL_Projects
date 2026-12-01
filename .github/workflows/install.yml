@@ -114,6 +114,18 @@ jobs:
       - name: the pipeline modules import
         run: python ci/check_imports.py --pipeline
 
+      - name: the projection table round trips
+        # In this job rather than the first because publish.py is a weekly job
+        # entry point, so the container's own pin set is what has to run it.
+        # fantasy_projection is the agent's copy of the rows the site serves,
+        # and the failure this guards is silent: a FLOAT column reaches the
+        # agent as 21.450000762939453 while stats.json still says 21.45.
+        #
+        # Mutation tested. A FLOAT column, CREATE TABLE IF NOT EXISTS instead
+        # of OR REPLACE, and dropping the transaction each fail this step. The
+        # last leaves 11 rows of a half-written week behind.
+        run: python ci/check_projection_table.py
+
       - name: a prefect flow actually runs
         # Importing prefect is not enough. prefect.server.api loads only when a
         # flow run starts an ephemeral API, so an incompatible fastapi passes
