@@ -1,6 +1,7 @@
 from pathlib import Path
 from typing import Literal
 import logging
+import threading
 import duckdb
 import sqlglot
 from sqlglot import exp
@@ -19,6 +20,13 @@ _VIEWS = set(QUERYABLE_VIEWS)
 # 49 rows. Anything past that is a query asking for data instead of an answer,
 # and against mart_player_week's 154k rows it would flood the context.
 MAX_ROWS = 50
+
+# Wall clock a single query_marts statement may run before it is interrupted.
+# The agent is public and the model writes the SQL, so a cross join of
+# mart_player_week with itself a few times (154k rows each) would otherwise
+# hold a CPU and the request open indefinitely. Every honest query in the
+# eval set finishes in well under a second.
+QUERY_TIMEOUT_S = 10.0
 _DB_PATH = Path(__file__).resolve().parent.parent / "db" / "serving.duckdb"
 
 def _validate(sql: str) -> None:
@@ -97,11 +105,24 @@ def query_marts(sql: str) -> dict:
         _validate(sql)
         sql = sqlglot.transpile(sql, read="duckdb", write="duckdb")[0]
         with duckdb.connect(str(_DB_PATH), read_only=True, config={"enable_external_access": False}) as con:
-            cur = con.execute(sql)
-            columns = [c[0] for c in cur.description]
-            # fetchmany, so a SELECT * never pulls every row into Python just
-            # to throw most of them away.
-            fetched = cur.fetchmany(MAX_ROWS + 1)
+            timer = threading.Timer(QUERY_TIMEOUT_S, con.interrupt)
+            timer.start()
+            try:
+                cur = con.execute(sql)
+                columns = [c[0] for c in cur.description]
+                # fetchmany, so a SELECT * never pulls every row into Python
+                # just to throw most of them away.
+                fetched = cur.fetchmany(MAX_ROWS + 1)
+            except duckdb.InterruptException:
+                return {
+                    "status": "error",
+                    "error_message": (
+                        f"The query ran longer than {QUERY_TIMEOUT_S:g} seconds and was stopped. "
+                        "Filter or aggregate more, and avoid joining large views to themselves."
+                    ),
+                }
+            finally:
+                timer.cancel()
             rows = [dict(zip(columns, row)) for row in fetched[:MAX_ROWS]]
             result = {"status": "success", "rows": rows}
             if len(fetched) > MAX_ROWS:

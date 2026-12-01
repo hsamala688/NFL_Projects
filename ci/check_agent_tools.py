@@ -12,6 +12,7 @@ agent.tools at it, so it needs neither data/raw/ nor db/.
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import duckdb
@@ -122,6 +123,21 @@ def main() -> int:
             "SELECT count(*) AS c FROM n"
         )
         check("a recursive CTE still works", r["status"] == "success", r.get("error_message", ""))
+
+        print("query_marts: the time limit")
+        saved_timeout, tools.QUERY_TIMEOUT_S = tools.QUERY_TIMEOUT_S, 0.5
+        started = time.monotonic()
+        # 64^7 rows: hours of work if nothing stops it.
+        r = tools.query_marts(
+            "SELECT count(*) FROM " + ", ".join(f"mart_player_week t{i}" for i in range(7))
+        )
+        elapsed = time.monotonic() - started
+        tools.QUERY_TIMEOUT_S = saved_timeout
+        check("a runaway query is stopped", r["status"] == "error" and "was stopped" in r.get("error_message", ""),
+              str(r))
+        check("close to the limit", elapsed < 5, f"{elapsed:.1f}s")
+        r = tools.query_marts("SELECT count(*) AS n FROM mart_player_week")
+        check("the connection is usable after a stop", r["status"] == "success", r.get("error_message", ""))
 
         print("query_marts: the row cap")
         r = tools.query_marts("SELECT * FROM mart_player_week")
