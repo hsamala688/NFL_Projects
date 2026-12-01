@@ -1,3 +1,4 @@
+import hmac
 import logging
 
 from fastapi import FastAPI, HTTPException, Security
@@ -24,7 +25,11 @@ _api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
 async def _require_api_key(api_key: str | None = Security(_api_key_header)) -> None:
-    if not AGENT_API_KEY or not api_key or api_key != AGENT_API_KEY:
+    # compare_digest, not !=, so the time a wrong key takes to reject does
+    # not reveal how many of its leading characters were right.
+    if not AGENT_API_KEY or not api_key or not hmac.compare_digest(
+        api_key.encode(), AGENT_API_KEY.encode()
+    ):
         raise HTTPException(status_code=403, detail="Forbidden")
 
 
