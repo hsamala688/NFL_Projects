@@ -603,6 +603,7 @@ OUT_OF_SCOPE = [
     "weather and field conditions",
     "play-calling intent or coaching decisions",
     "receiver separation, drops, and anything requiring film or tracking data",
+    "kickers and team defenses (fantasy K and DST): the data covers only QB, RB, WR and TE",
 ]
 
 

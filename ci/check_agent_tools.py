@@ -4,8 +4,9 @@ Run from the repo root:  python ci/check_agent_tools.py
 
 Everything an agent tool promises that does not need a model to verify: which
 tables query_marts accepts and refuses, the row cap, what the rendered prompt
-tells the model, how rank_fantasy resolves a week and orders its rows, and
-that evidence capture records any tool's rows. Builds its own DuckDB in a temp directory and points
+tells the model, how rank_fantasy resolves a week and orders its rows, that
+evidence capture records any tool's rows, and that the instruction tells the
+model about every tool it has. Builds its own DuckDB in a temp directory and points
 agent.tools at it, so it needs neither data/raw/ nor db/.
 """
 import re
@@ -20,6 +21,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import agent.tools as tools  # noqa: E402
+from agent.agent import INSTRUCTION, root_agent  # noqa: E402
 from agent.respond import _evidence_for  # noqa: E402
 from agent.semantic_layer import COLUMNS, QUERYABLE_VIEWS, render_for_prompt  # noqa: E402
 
@@ -205,6 +207,19 @@ def main() -> int:
     check("but are listed as queryable in their own section",
           all(n in sections.get(v, "") for v, names in hidden.items() for n in names))
     check("and get_definition still finds them", "air yards share" in tools.get_definition("wopr"))
+
+    print("the agent's instruction")
+    # A registered tool the rules never mention is how rank_fantasy sat unused
+    # between items 4 and 5: the model had it and was never told when to call it.
+    names = [t.__name__ for t in root_agent.tools]
+    unnamed = [n for n in names if f"{n}(" not in INSTRUCTION.split("# NFL schema")[0]]
+    check("every registered tool is named in the tool choice rules", not unnamed, str(unnamed))
+    check("the role covers all four fantasy positions", "QB, RB, WR and TE" in INSTRUCTION.split("\n", 1)[0])
+    check("projections must be labeled as projections",
+          "'projected'" in INSTRUCTION and "never present one as points" in INSTRUCTION)
+    check("kickers and defenses are marked out of scope", "kickers and team defenses" in INSTRUCTION)
+    years = re.findall(r"1999 to 20\d\d|through 20\d\d", INSTRUCTION)
+    check("the instruction names no end year either", not years, str(years))
 
     print()
     if failures:

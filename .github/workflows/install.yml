@@ -73,8 +73,10 @@ jobs:
         # from the whitelist, restoring "Data covers 1999 to 2025", ignoring
         # in_prompt, ranking projections by the stored half PPR rank,
         # inferring playoffs from the week number, dropping the tie breaker,
-        # capturing evidence only for named tools, and dropping the source
-        # from the evidence query each fail this step.
+        # capturing evidence only for named tools, dropping the source from
+        # the evidence query, registering a tool the instruction never names,
+        # reverting the role to a QB analyst, and dropping kickers and
+        # defenses from the out of scope list each fail this step.
         run: python ci/check_agent_tools.py
 
       - name: a prefect flow actually runs
