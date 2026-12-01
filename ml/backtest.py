@@ -42,8 +42,43 @@ USAGE_LOOKBACK_WEEKS = 3
 # the first season in the mart, so some burn-in is unavoidable.
 FIRST_EVAL_SEASON = 2015
 
+# The consensus table cannot start earlier: the weekly FantasyPros pages in the
+# nflverse archive begin 2020-10-16, which is partway through 2020.
+CONSENSUS_FIRST_SEASON = 2020
 
-def load_player_weeks(db_path: Path = DB_PATH) -> pd.DataFrame:
+# Everything predict() is allowed to see. An allowlist rather than a denylist,
+# because a column added to the mart later would otherwise silently become
+# available.
+#
+# Dropping the target alone is not enough, and the gap is not a time leak so
+# the walk-forward assertion never catches it. The mart row for the week being
+# predicted carries that week's own box score, and half-PPR is a deterministic
+# function of exactly those columns. A naive feature list of "everything except
+# the target" scored MAE 0.2551 and within-week Spearman 0.9867 against
+# consensus's 0.450 to 0.670, which is not a model, it is arithmetic on the
+# answer. The harness withholds the future; this withholds the present.
+#
+# It costs a legitimate model nothing. Features have to be derived from
+# history, and all a predictor needs from the row itself is who, where, when
+# and against whom. ecr stays because ConsensusRank reads it off the row and it
+# is verified pre-kickoff information, but a model must exclude it from its
+# features or it beats consensus by consulting consensus.
+PRE_KICKOFF_COLUMNS = [
+    "player_id",
+    "player_name",
+    "position",
+    "season",
+    "week",
+    "team",
+    "opponent_team",
+    "time_index",
+    "prior_usage_weeks",
+    "ecr",
+    "pre_kickoff",
+]
+
+
+def load_player_weeks(db_path: Path = DB_PATH, con=None) -> pd.DataFrame:
     """
     Regular-season player-weeks, with the prior-usage count already computed.
 
@@ -65,7 +100,14 @@ def load_player_weeks(db_path: Path = DB_PATH) -> pd.DataFrame:
     The filter happened to behave because NaN > 0 is false, but a NULL standing
     in for a count propagates silently through anything that later touches it.
     """
-    con = duckdb.connect(str(db_path), read_only=True)
+    # An open connection can be handed in, and the publish path has to.
+    # DuckDB refuses a second connection to the same file under a different
+    # configuration, and serving.duckdb is opened there with external access
+    # disabled, which this function must not assume: against nfl.duckdb the
+    # views are parquet backed and need it.
+    owns_connection = con is None
+    if owns_connection:
+        con = duckdb.connect(str(db_path), read_only=True)
     try:
         df = con.execute(
             f"""
@@ -96,8 +138,52 @@ def load_player_weeks(db_path: Path = DB_PATH) -> pd.DataFrame:
               AND position IN {POSITIONS}
             """
         ).df()
+        # Consensus arrives as a column rather than through history, because
+        # the rank for week N comes from the week N scrape, which is
+        # information available before kickoff. ecr_weekly is unique on
+        # (player_id, season, week) by construction, so this stays 1:1 and the
+        # window above is unaffected.
+        #
+        # Optional on purpose. ECR exists for the consensus comparison and the
+        # projection path never reads it, so requiring it here would make the
+        # weekly job depend on a pull that only the backtest needs. Absent, the
+        # merge below leaves ecr null and consensus_evaluable returns nothing,
+        # which is the honest answer to "compare against consensus" when no
+        # consensus data is present.
+        has_ecr = con.execute(
+            """
+            SELECT count(*) FROM information_schema.tables
+            WHERE table_name = 'ecr_weekly'
+            """
+        ).fetchone()[0]
+        consensus = (
+            con.execute(
+                "SELECT player_id, season, week, ecr, pre_kickoff FROM ecr_weekly"
+            ).df()
+            if has_ecr
+            else pd.DataFrame(
+                {
+                    "player_id": pd.Series(dtype="object"),
+                    "season": pd.Series(dtype="int32"),
+                    "week": pd.Series(dtype="int32"),
+                    "ecr": pd.Series(dtype="float64"),
+                    "pre_kickoff": pd.Series(dtype="boolean"),
+                }
+            )
+        )
     finally:
-        con.close()
+        if owns_connection:
+            con.close()
+    df = df.merge(consensus, on=["player_id", "season", "week"], how="left")
+    # Deterministic order, and this is not cosmetic. The query has no ORDER BY
+    # and DuckDB parallelizes the scan, so row order varied between processes:
+    # one run started at player 00-0000145 and the next at 00-0000166. Nothing
+    # downstream reorders it before a model sees it, so XGBoost's subsample
+    # drew a different subset each process and two fits of identical data with
+    # an identical seed produced models differing by up to 1.08 fantasy points
+    # per player. build_features sorts internally and so looked stable, which
+    # is what made this hard to see.
+    df = df.sort_values(["player_id", "season", "week"]).reset_index(drop=True)
     return add_time_index(df)
 
 
@@ -125,10 +211,30 @@ def evaluable(df: pd.DataFrame) -> pd.DataFrame:
     return df[df["prior_usage_weeks"] > 0]
 
 
+def consensus_evaluable(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    The subset where consensus is a genuine forecast, for the second table.
+
+    Two restrictions on top of the usage filter. The player-week has to carry
+    an ECR at all, which covers about 81% of mart rows because FantasyPros
+    ranks a slate of roughly 434 players rather than everyone in a box score.
+    And pre_kickoff has to hold, because the scrapes are Friday dominant and
+    7.11% of ECR rows ranked players whose own game had already started.
+
+    Scoring consensus on rows the other predictors do not see, or the reverse,
+    would break the harness's only real guarantee. So this defines a whole
+    population and every predictor is re-scored on it, which is why the phase
+    reports two tables instead of one blended number.
+    """
+    rows = evaluable(df)
+    return rows[rows["ecr"].notna() & rows["pre_kickoff"].fillna(False)]
+
+
 def walk_forward(
     df: pd.DataFrame,
     predictors: list,
     first_eval_season: int = FIRST_EVAL_SEASON,
+    eval_rows: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """
     Fit each predictor on the past, score it on one week, roll, and stack.
@@ -136,8 +242,13 @@ def walk_forward(
     Returns one row per (predictor, player_id, season, week) with the actual
     and the prediction, so the metrics step can group it any way it likes and
     every predictor is guaranteed to have been asked the same questions.
+
+    eval_rows narrows what is scored, never what is trained on. History is
+    always the full frame up to the fold, because restricting training to the
+    rows a comparison happens to cover would handicap the baselines for no
+    reason. Passing consensus_evaluable(df) is what produces the second table.
     """
-    eval_rows = evaluable(df)
+    eval_rows = evaluable(df) if eval_rows is None else eval_rows
     eval_times = sorted(
         eval_rows.loc[eval_rows["season"] >= first_eval_season, "time_index"].unique()
     )
@@ -157,9 +268,11 @@ def walk_forward(
             f"{history['time_index'].max()}"
         )
 
-        # Dropped, not merely undocumented. A predictor cannot read the answer
-        # it is being asked for if the column is not there.
-        asked = upcoming.drop(columns=[TARGET])
+        # Selected, not merely documented. A predictor cannot read the answer
+        # it is being asked for, nor the box score that determines it, if the
+        # columns are not there. Indexing by the allowlist rather than dropping
+        # the target also fails loudly if a name in it ever disappears.
+        asked = upcoming[PRE_KICKOFF_COLUMNS]
 
         for predictor in predictors:
             predictor.fit(history)
@@ -174,6 +287,10 @@ def walk_forward(
                         "week": upcoming["week"].values,
                         "actual": upcoming[TARGET].values,
                         "predicted": preds,
+                        # Carried with the data so the report cannot forget it.
+                        # A rank has no MAE, and printing one anyway would be
+                        # a confidently meaningless number.
+                        "rank_only": getattr(predictor, "rank_only", False),
                     }
                 )
             )
@@ -301,6 +418,45 @@ class Last3Appearances:
         return out
 
 
+class ConsensusRank:
+    """
+    FantasyPros expert consensus rank, the baseline PLAN.md calls the one to
+    beat. Hundreds of analysts aggregated, so this is the honest bar.
+
+    It predicts nothing and fits nothing. The rank for week N comes from the
+    week N scrape, which is information available before kickoff, so it rides
+    in on the row being asked about rather than being derived from history.
+    fit() is therefore a no-op that exists to satisfy the harness, which is
+    itself worth noting: the interface accommodates a predictor that is really
+    a lookup, without the harness needing to know the difference.
+
+    predict returns the negated rank. Spearman only cares about monotonic
+    order, and negating makes a better rank a higher score, matching the
+    direction of the target so the correlation sign is comparable with
+    everything else rather than inverted.
+
+    rank_only because ECR carries no projected points anywhere in the source.
+    There is no units-of-fantasy-points reading of a rank, so MAE is suppressed
+    rather than computed.
+    """
+
+    name = "consensus_ecr"
+    rank_only = True
+
+    def fit(self, history: pd.DataFrame) -> None:
+        pass
+
+    def predict(self, upcoming: pd.DataFrame) -> pd.Series:
+        ranks = upcoming["ecr"]
+        # consensus_evaluable guarantees every scored row carries a rank, so a
+        # gap here means the population and the predictor have diverged.
+        assert ranks.notna().all(), (
+            f"{int(ranks.isna().sum())} scored rows have no ECR; the "
+            "evaluation population should have excluded them"
+        )
+        return -ranks
+
+
 def metrics(preds: pd.DataFrame) -> pd.DataFrame:
     """
     MAE and mean within-week rank correlation, per predictor and position.
@@ -325,12 +481,17 @@ def metrics(preds: pd.DataFrame) -> pd.DataFrame:
             r = week_rows["predicted"].corr(week_rows["actual"], method="spearman")
             if pd.notna(r):
                 correlations.append(r)
+        rank_only = bool(group["rank_only"].iloc[0])
         rows.append(
             {
                 "predictor": name,
                 "position": position,
                 "n": len(group),
-                "mae": (group["predicted"] - group["actual"]).abs().mean(),
+                # A rank has no units of fantasy points, so there is no MAE to
+                # report. Left as NaN and rendered blank rather than filled
+                # with an arithmetic result that would mean nothing.
+                "mae": float("nan") if rank_only
+                else (group["predicted"] - group["actual"]).abs().mean(),
                 "spearman": sum(correlations) / len(correlations) if correlations else float("nan"),
                 "weeks": len(correlations),
             }
@@ -338,23 +499,29 @@ def metrics(preds: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows).sort_values(["predictor", "position"])
 
 
-def print_report(preds: pd.DataFrame) -> None:
-    """The deliverable of this phase, in the plainest form that carries it."""
+def print_report(preds: pd.DataFrame, title: str) -> None:
+    """One table. The phase prints two, over two populations, deliberately."""
     table = metrics(preds)
+    rows_per = preds.groupby("predictor").size().iloc[0]
+    print(f"\n{title}")
     print(
-        f"\nscored {len(preds):,} player-weeks, "
+        f"  {rows_per:,} player-weeks per predictor, "
         f"seasons {preds['season'].min()} to {preds['season'].max()}\n"
     )
     print(f"{'predictor':<20}{'pos':<5}{'n':>8}{'MAE':>9}{'spearman':>11}{'weeks':>7}")
     for _, r in table.iterrows():
+        mae = "        -" if pd.isna(r["mae"]) else f"{r['mae']:>9.3f}"
         print(
             f"{r['predictor']:<20}{r['position']:<5}{r['n']:>8,}"
-            f"{r['mae']:>9.3f}{r['spearman']:>11.3f}{r['weeks']:>7}"
+            f"{mae}{r['spearman']:>11.3f}{r['weeks']:>7}"
         )
     print()
     for name, group in preds.groupby("predictor"):
-        mae = (group["predicted"] - group["actual"]).abs().mean()
-        print(f"{name:<20}overall MAE {mae:.3f}")
+        if bool(group["rank_only"].iloc[0]):
+            print(f"{name:<20}overall MAE        -  (rank only, no projected points)")
+        else:
+            mae = (group["predicted"] - group["actual"]).abs().mean()
+            print(f"{name:<20}overall MAE {mae:.3f}")
 
 
 def main() -> None:
@@ -369,14 +536,27 @@ def main() -> None:
 
     df = load_player_weeks()
     rows = evaluable(df)
+    restricted = consensus_evaluable(df)
     print(f"player-weeks loaded:  {len(df):,}")
     print(f"evaluable:            {len(rows):,}")
-    print(f"weeks to score:       "
-          f"{rows.loc[rows['season'] >= args.first_eval_season, 'time_index'].nunique():,}")
+    print(f"consensus-restricted: {len(restricted):,}")
 
-    preds = walk_forward(df, [Last3Appearances()], args.first_eval_season)
-    print("no leak detected across any fold")
-    print_report(preds)
+    # Table one: the full span, where consensus does not reach.
+    full = walk_forward(df, [Last3Appearances()], args.first_eval_season)
+    print("\nno leak detected across any fold")
+    print_report(full, f"FULL BACKTEST, {args.first_eval_season} onward")
+
+    # Table two: only where consensus is a genuine forecast, with recent-form
+    # re-scored on exactly those rows so the columns are comparable.
+    preds = walk_forward(
+        df,
+        [Last3Appearances(), ConsensusRank()],
+        CONSENSUS_FIRST_SEASON,
+        eval_rows=restricted,
+    )
+    print_report(
+        preds, f"CONSENSUS-RESTRICTED, {CONSENSUS_FIRST_SEASON} onward, pre-kickoff only"
+    )
 
 
 if __name__ == "__main__":

@@ -1,12 +1,19 @@
 """
 The weekly pipeline, end to end.
 
-    pull pbp + player stats -> load views -> dbt run -> dbt test
-        -> build serving db -> publish
+    pull pbp + player stats + schedules -> load views -> dbt run -> dbt test
+        -> build serving db -> snapshot sentiment -> publish
 
-The last two stages are the point of the flow existing. Before they were
-wired in, the flow stopped at `dbt test` and the serving database the agent
-actually reads was built by hand, which is why weekly automation did not
+Nine stages. The last two carry opposite failure policies on purpose. Publish
+aborts loudly, because the projection is the headline feature and the
+manifest-pointer-last ordering makes a loud failure safe: the previous
+artifact keeps serving. The sentiment snapshot never fails the run, because
+nothing reads it yet and an outage should cost one week of accumulating
+history rather than a week of artifacts.
+
+Build serving db and publish are the point of the flow existing. Before they
+were wired in, the flow stopped at `dbt test` and the serving database the
+agent actually reads was built by hand, which is why weekly automation did not
 work. Scheduling was never the missing piece.
 
 Invoked as a one shot command, not a daemon. A weekly job should not need a
@@ -63,6 +70,22 @@ def pull_player_stats_task(seasons: list[int]):
     )
 
 
+@task(name="Pull Schedules")
+def pull_schedules_task(seasons: list[int]):
+    """
+    Download the schedule, which the projection stage cannot do without.
+
+    A projection targets upcoming_week, which has no mart row, so the opponent
+    a player faces next week exists in no other dataset here. A fresh
+    container with no data/raw would otherwise reach build_serving_db with no
+    schedules view and fail there instead of at the pull.
+    """
+    _run(
+        [sys.executable, "ingestion/pull_schedules.py", "--seasons", *[str(s) for s in seasons]],
+        REPO_ROOT,
+    )
+
+
 @task(name="Load DuckDB Views")
 def load_duckdb_task():
     """Register Parquet files as DuckDB views."""
@@ -93,6 +116,40 @@ def build_serving_db_task():
     _run([sys.executable, "serving/build_serving_db.py"], REPO_ROOT)
 
 
+@task(name="Snapshot Sleeper Sentiment")
+def snapshot_sleeper_task(bucket: str | None, out_dir: str | None):
+    """
+    Capture this week's trending adds and drops. Never fails the run.
+
+    Deliberately the opposite policy to the projection stage, which aborts
+    loudly. Sleeper is optional enrichment: nothing downstream reads it yet and
+    nothing in the payload depends on it, so an outage should cost one week of
+    sentiment history rather than a week of artifacts. The projection is the
+    headline feature and its absence must be loud; this is neither.
+
+    Runs after the serving db exists, because it resolves the completed week
+    from there rather than reimplementing that derivation, and because it is a
+    snapshot of now rather than an input to the marts.
+
+    Phase 4b cannot be measured yet. Sleeper's trending endpoint serves a
+    window ending now and retains exactly 168 hours, so there is no history to
+    backfill and a week not captured is gone. This accumulates it.
+    """
+    if not bucket and not out_dir:
+        print("no --bucket and no --out-dir: not snapshotting sentiment")
+        return
+    cmd = [sys.executable, "ingestion/pull_sleeper.py",
+           "--serving-db", "db/serving.duckdb"]
+    if bucket:
+        cmd += ["--bucket", bucket]
+    if out_dir:
+        cmd += ["--out-dir", out_dir]
+    try:
+        _run(cmd, REPO_ROOT)
+    except subprocess.CalledProcessError as error:
+        print(f"sentiment snapshot failed, continuing: {error}")
+
+
 @task(name="Publish Artifacts")
 def publish_task(bucket: str | None, out_dir: str | None):
     """
@@ -121,10 +178,12 @@ def nfl_pipeline(
     seasons = seasons or default_seasons()
     pull_pbp_task(seasons)
     pull_player_stats_task(seasons)
+    pull_schedules_task(seasons)
     load_duckdb_task()
     dbt_run_task()
     dbt_test_task()
     build_serving_db_task()
+    snapshot_sleeper_task(bucket, out_dir)
     publish_task(bucket, out_dir)
 
 

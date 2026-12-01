@@ -12,7 +12,20 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DB = REPO_ROOT / "db" / "nfl.duckdb"
 SERVING_DB = REPO_ROOT / "db" / "serving.duckdb"
-VIEWS = ["mart_qb_season", "int_qb_plays", "mart_player_week"]
+# schedules is here because serving.duckdb has to be self-sufficient:
+# publish.py opens it with enable_external_access disabled, so a
+# parquet-backed view would be unreadable, and the projection path needs the
+# schedule to know who a team plays next week. 15k rows.
+#
+# ecr_weekly is deliberately NOT here. It exists for the consensus comparison
+# in the backtest, which reads db/nfl.duckdb directly, and putting it here
+# would make the weekly job depend on a pull that only offline analysis needs.
+VIEWS = [
+    "mart_qb_season",
+    "int_qb_plays",
+    "mart_player_week",
+    "schedules",
+]
 
 
 def _sql_literal(value) -> str:

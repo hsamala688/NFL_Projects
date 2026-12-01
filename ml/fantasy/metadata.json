@@ -1,0 +1,29 @@
+{
+  "features": [
+    "form_3",
+    "form_6",
+    "form_season",
+    "rec_3",
+    "targets_3",
+    "carries_3",
+    "attempts_3",
+    "target_share_3",
+    "wopr_3",
+    "games_played",
+    "opp_allowed",
+    "is_QB",
+    "is_RB",
+    "is_TE",
+    "is_WR"
+  ],
+  "heads": [
+    "ceiling",
+    "floor",
+    "half_ppr",
+    "receptions"
+  ],
+  "target": "fpts_half_ppr",
+  "xgboost": "3.2.0",
+  "trained_through_time_index": 475,
+  "git_sha": "bd9e304"
+}
