@@ -30,3 +30,11 @@ CLUSTER-10C-Submission/
 .idea/
 .vscode/
 .DS_Store
+
+# Secrets. .gitignore keeps these out of git, but this file replaces
+# .gitignore for the upload, so without these lines a local .env (the
+# Gemini key, AGENT_API_KEY) rides along into the Cloud Build source bucket.
+.env
+.env.*
+**/.env
+**/.env.*
