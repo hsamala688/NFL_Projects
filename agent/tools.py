@@ -12,6 +12,12 @@ from ml.predict import prepare_features, compute_qb_cpoe, MODEL_PATH
 from agent.semantic_layer import COLUMNS, METRICS, QUERYABLE_VIEWS
 
 _VIEWS = set(QUERYABLE_VIEWS)
+
+# Rows a query_marts result may carry into the model's context. 50 because the
+# largest honest season-level answer seen so far, every QB-season in 2023, was
+# 49 rows. Anything past that is a query asking for data instead of an answer,
+# and against mart_player_week's 154k rows it would flood the context.
+MAX_ROWS = 50
 _DB_PATH = Path(__file__).resolve().parent.parent / "db" / "serving.duckdb"
 
 def _validate(sql: str) -> None:
@@ -49,8 +55,11 @@ def _validate(sql: str) -> None:
 def query_marts(sql: str) -> dict:
     """
     Run a read-only SELECT against the NFL marts and return the rows.
-    Use for raw stats and aggregates. sql must be a single SELECT against
-    mart_qb_season or int_qb_plays. Returns status plus rows, or an error message.
+    Use for raw stats and aggregates. sql must be a single SELECT against the
+    views listed in the schema section of your instructions. Returns at most
+    50 rows; a longer result comes back with truncated set to true, so
+    aggregate or use ORDER BY with LIMIT instead. Returns status plus rows, or
+    an error message.
     """
 
     try:
@@ -59,8 +68,18 @@ def query_marts(sql: str) -> dict:
         with duckdb.connect(str(_DB_PATH), read_only=True, config={"enable_external_access": False}) as con:
             cur = con.execute(sql)
             columns = [c[0] for c in cur.description]
-            rows = [dict(zip(columns, row)) for row in cur.fetchall()]
-            return {"status": "success", "rows": rows}
+            # fetchmany, so a SELECT * never pulls every row into Python just
+            # to throw most of them away.
+            fetched = cur.fetchmany(MAX_ROWS + 1)
+            rows = [dict(zip(columns, row)) for row in fetched[:MAX_ROWS]]
+            result = {"status": "success", "rows": rows}
+            if len(fetched) > MAX_ROWS:
+                result["truncated"] = True
+                result["note"] = (
+                    f"Only the first {MAX_ROWS} rows are shown. Aggregate in SQL, or "
+                    "use ORDER BY with LIMIT, to get the rows that answer the question."
+                )
+            return result
     except Exception as e:
         return {"status": "error", "error_message": str(e)}
 
