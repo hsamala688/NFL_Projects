@@ -78,7 +78,7 @@ PRE_KICKOFF_COLUMNS = [
 ]
 
 
-def load_player_weeks(db_path: Path = DB_PATH) -> pd.DataFrame:
+def load_player_weeks(db_path: Path = DB_PATH, con=None) -> pd.DataFrame:
     """
     Regular-season player-weeks, with the prior-usage count already computed.
 
@@ -100,7 +100,14 @@ def load_player_weeks(db_path: Path = DB_PATH) -> pd.DataFrame:
     The filter happened to behave because NaN > 0 is false, but a NULL standing
     in for a count propagates silently through anything that later touches it.
     """
-    con = duckdb.connect(str(db_path), read_only=True)
+    # An open connection can be handed in, and the publish path has to.
+    # DuckDB refuses a second connection to the same file under a different
+    # configuration, and serving.duckdb is opened there with external access
+    # disabled, which this function must not assume: against nfl.duckdb the
+    # views are parquet backed and need it.
+    owns_connection = con is None
+    if owns_connection:
+        con = duckdb.connect(str(db_path), read_only=True)
     try:
         df = con.execute(
             f"""
@@ -136,14 +143,37 @@ def load_player_weeks(db_path: Path = DB_PATH) -> pd.DataFrame:
         # information available before kickoff. ecr_weekly is unique on
         # (player_id, season, week) by construction, so this stays 1:1 and the
         # window above is unaffected.
-        consensus = con.execute(
+        #
+        # Optional on purpose. ECR exists for the consensus comparison and the
+        # projection path never reads it, so requiring it here would make the
+        # weekly job depend on a pull that only the backtest needs. Absent, the
+        # merge below leaves ecr null and consensus_evaluable returns nothing,
+        # which is the honest answer to "compare against consensus" when no
+        # consensus data is present.
+        has_ecr = con.execute(
             """
-            SELECT player_id, season, week, ecr, pre_kickoff
-            FROM ecr_weekly
+            SELECT count(*) FROM information_schema.tables
+            WHERE table_name = 'ecr_weekly'
             """
-        ).df()
+        ).fetchone()[0]
+        consensus = (
+            con.execute(
+                "SELECT player_id, season, week, ecr, pre_kickoff FROM ecr_weekly"
+            ).df()
+            if has_ecr
+            else pd.DataFrame(
+                {
+                    "player_id": pd.Series(dtype="object"),
+                    "season": pd.Series(dtype="int32"),
+                    "week": pd.Series(dtype="int32"),
+                    "ecr": pd.Series(dtype="float64"),
+                    "pre_kickoff": pd.Series(dtype="boolean"),
+                }
+            )
+        )
     finally:
-        con.close()
+        if owns_connection:
+            con.close()
     df = df.merge(consensus, on=["player_id", "season", "week"], how="left")
     # Deterministic order, and this is not cosmetic. The query has no ORDER BY
     # and DuckDB parallelizes the scan, so row order varied between processes:

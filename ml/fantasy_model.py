@@ -423,7 +423,7 @@ class FantasyModel:
 
 
 def upcoming_slate(
-    season: int, week: int, db_path: Path = bt.DB_PATH
+    season: int, week: int, db_path: Path = bt.DB_PATH, con=None
 ) -> pd.DataFrame:
     """
     Rows for a week that has not been played, in the shape the mart would have.
@@ -448,7 +448,9 @@ def upcoming_slate(
     because every feature is shift(1) based so a row's own outcome never enters
     its own features.
     """
-    con = duckdb.connect(str(db_path), read_only=True)
+    owns_connection = con is None
+    if owns_connection:
+        con = duckdb.connect(str(db_path), read_only=True)
     try:
         slate = con.execute(
             f"""
@@ -482,11 +484,52 @@ def upcoming_slate(
             """
         ).df()
     finally:
-        con.close()
+        if owns_connection:
+            con.close()
 
     for column in OUTCOME_COLUMNS:
         slate[column] = np.nan
     return slate
+
+
+def projection_rows(
+    season: int, week: int, db_path: Path = bt.DB_PATH, con=None
+) -> dict[str, list[dict]]:
+    """
+    Contract-shaped projection rows for one upcoming week, grouped by position.
+
+    The shape `fantasy_projections` expects in stats.json. Nothing here is
+    caught: a missing artifact, a feature list that no longer matches, or a
+    failed projection raises. Publishing a week with the headline feature
+    silently emptied is the kind of degradation nobody notices until March,
+    and the manifest-pointer-last ordering already makes a loud failure safe,
+    since the previous artifact keeps serving and /api/health keeps reporting
+    the old week.
+
+    Reads whichever database it is handed. The publish path passes
+    db/serving.duckdb, which carries materialized tables rather than
+    parquet-backed views, so this works with external access disabled.
+    """
+    history = bt.load_player_weeks(db_path, con=con)
+    slate = upcoming_slate(season, week, db_path, con=con)
+    if slate.empty:
+        raise ValueError(f"no slate for {season} week {week}: nothing to project")
+
+    combined = bt.add_time_index(
+        pd.concat(
+            [history.drop(columns=["time_index"]), slate], ignore_index=True
+        )
+    )
+    model = FantasyModel.load(build_features(combined))
+    projected = model.project(
+        combined[(combined["season"] == season) & (combined["week"] == week)]
+    )
+    return {
+        position: projected[projected["position"] == position]
+        .sort_values("rank")
+        .to_dict(orient="records")
+        for position in bt.POSITIONS
+    }
 
 
 def _git_sha() -> str:

@@ -1,8 +1,8 @@
 """
 The weekly pipeline, end to end.
 
-    pull pbp + player stats -> load views -> dbt run -> dbt test
-        -> build serving db -> publish
+    pull pbp + player stats + schedules -> load views -> dbt run
+        -> dbt test -> build serving db -> publish
 
 The last two stages are the point of the flow existing. Before they were
 wired in, the flow stopped at `dbt test` and the serving database the agent
@@ -59,6 +59,22 @@ def pull_player_stats_task(seasons: list[int]):
     """
     _run(
         [sys.executable, "ingestion/pull_player_stats.py", "--seasons", *[str(s) for s in seasons]],
+        REPO_ROOT,
+    )
+
+
+@task(name="Pull Schedules")
+def pull_schedules_task(seasons: list[int]):
+    """
+    Download the schedule, which the projection stage cannot do without.
+
+    A projection targets upcoming_week, which has no mart row, so the opponent
+    a player faces next week exists in no other dataset here. A fresh
+    container with no data/raw would otherwise reach build_serving_db with no
+    schedules view and fail there instead of at the pull.
+    """
+    _run(
+        [sys.executable, "ingestion/pull_schedules.py", "--seasons", *[str(s) for s in seasons]],
         REPO_ROOT,
     )
 
@@ -121,6 +137,7 @@ def nfl_pipeline(
     seasons = seasons or default_seasons()
     pull_pbp_task(seasons)
     pull_player_stats_task(seasons)
+    pull_schedules_task(seasons)
     load_duckdb_task()
     dbt_run_task()
     dbt_test_task()

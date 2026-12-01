@@ -41,6 +41,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from ml.fantasy_model import CONTRACT_COLUMNS, projection_rows  # noqa: E402
 from ml.predict import (  # noqa: E402
     CPOE_COLUMNS,
     MODEL_PATH,
@@ -196,6 +197,7 @@ def build_payload(
     season: int,
     completed_week: int,
     upcoming_week: int,
+    projections: dict[str, list[dict]],
     generated_at: str | None = None,
 ) -> dict:
     """
@@ -210,11 +212,23 @@ def build_payload(
     manifest = build_manifest(
         season, completed_week, upcoming_week, row_counts(con), generated_at
     )
+
+    # Shape drift here would reach the site rather than fail, since the edge
+    # carries this key as opaque bytes and never parses it. Same reason the
+    # CPOE rows are asserted below: the payload is the last place a wrong
+    # shape can be caught cheaply.
+    for position in POSITIONS:
+        assert position in projections, f"no projections for {position}"
+        for row in projections[position]:
+            assert list(row) == CONTRACT_COLUMNS, (
+                f"projection shape drifted for {position}: {list(row)}"
+            )
+
     return {
         "schema_version": SCHEMA_VERSION,
         "manifest": manifest,
         "qb_cpoe": qb_cpoe_rows(con, season),
-        "fantasy_projections": {pos: [] for pos in POSITIONS},
+        "fantasy_projections": {pos: projections[pos] for pos in POSITIONS},
     }
 
 
@@ -324,11 +338,26 @@ def main() -> int:
             f"  season {season}, completed week {completed_week}, "
             f"upcoming week {upcoming_week}"
         )
-        payload = build_payload(con, season, completed_week, upcoming_week)
+        # Nothing is caught. A missing artifact, a feature list that no
+        # longer matches the saved weights, or a failed projection aborts the
+        # run before anything is written, and the manifest-pointer-last
+        # ordering means the previous week's artifact keeps serving while
+        # /api/health keeps reporting the old week. That is a visible signal;
+        # publishing a week with the headline feature silently emptied is not.
+        projections = projection_rows(
+            season, upcoming_week, args.serving_db, con=con
+        )
+        payload = build_payload(
+            con, season, completed_week, upcoming_week, projections
+        )
     finally:
         con.close()
 
     print(f"  qb_cpoe rows: {len(payload['qb_cpoe']):,}")
+    print(
+        "  fantasy_projections: "
+        + ", ".join(f"{pos} {len(projections[pos])}" for pos in POSITIONS)
+    )
 
     if args.out_dir:
         stats_path, pointer_path = write_local(payload, args.out_dir, args.serving_db)
