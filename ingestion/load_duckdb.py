@@ -9,7 +9,7 @@ RAW_DIR = Path(__file__).resolve().parent.parent / "data" / "raw"
 # and becomes both a per-season view and one unified view named for the prefix.
 # Adding a dataset here is all that is needed to expose it to dbt, which reads
 # only the unified views through models/staging/sources.yml.
-DATASETS = ["pbp", "player_stats", "ecr_weekly"]
+DATASETS = ["pbp", "player_stats", "ecr_weekly", "schedules"]
 
 
 def register(conn, raw_dir: Path, prefix: str) -> int:

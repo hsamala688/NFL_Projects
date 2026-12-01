@@ -43,6 +43,7 @@ import json
 import subprocess
 from pathlib import Path
 
+import duckdb
 import numpy as np
 import pandas as pd
 import xgboost as xgb
@@ -76,6 +77,21 @@ FEATURES = [
 ]
 
 TARGETS = {"half_ppr": bt.TARGET, "receptions": "receptions"}
+
+# Mirrors ml/backtest.py's own filter window, so the projected population is
+# the one the model was scored on rather than a different slice.
+USAGE_LOOKBACK = bt.USAGE_LOOKBACK_WEEKS
+
+# Everything the mart carries that a future week cannot know. Set to NaN on a
+# synthesized slate rather than omitted, so the frame concatenates with real
+# rows without pandas inventing columns or dtypes.
+OUTCOME_COLUMNS = [
+    "attempts", "carries", "targets", "receptions",
+    "passing_yards", "rushing_yards", "receiving_yards",
+    "passing_tds", "rushing_tds", "receiving_tds",
+    "target_share", "air_yards_share", "wopr",
+    bt.TARGET, "prior_usage_weeks", "ecr", "pre_kickoff",
+]
 
 # The frozen fantasy_projections row shape, in the order
 # server/fixtures/stats.json uses, so a produced row diffs cleanly against the
@@ -404,6 +420,73 @@ class FantasyModel:
         # Column order matches server/fixtures/stats.json exactly, so a
         # produced row can be diffed against the fixture that documents it.
         return out[CONTRACT_COLUMNS]
+
+
+def upcoming_slate(
+    season: int, week: int, db_path: Path = bt.DB_PATH
+) -> pd.DataFrame:
+    """
+    Rows for a week that has not been played, in the shape the mart would have.
+
+    This is the one place production and the backtest genuinely differ. The
+    harness takes `upcoming` from the mart, which works because the week has
+    happened and the row exists; it only has to withhold the outcome. A
+    projection targets `upcoming_week`, which has no mart row at all, so the
+    slate has to be constructed.
+
+    Three questions, three sources. Who plays: anyone with an attempt, carry or
+    target in the previous 3 weeks, which is the same pre-kickoff criterion the
+    evaluability filter uses, so the population matches what the model was
+    scored on. Which team: his most recent, which matters for a player traded
+    mid-season. Who he faces: the schedule, since the mart cannot know.
+
+    A team on bye has no schedule row for the week and so drops out of the
+    join, which is correct rather than a gap: there is nothing to project.
+
+    Outcome columns come back as NaN. That is not a placeholder to fill in
+    later, it is the honest representation, and build_features tolerates it
+    because every feature is shift(1) based so a row's own outcome never enters
+    its own features.
+    """
+    con = duckdb.connect(str(db_path), read_only=True)
+    try:
+        slate = con.execute(
+            f"""
+            WITH recent AS (
+                SELECT
+                    player_id, player_name, position, team,
+                    row_number() OVER (
+                        PARTITION BY player_id ORDER BY week DESC
+                    ) AS recency
+                FROM mart_player_week
+                WHERE season = {season}
+                  AND season_type = 'REG'
+                  AND week BETWEEN {week} - {USAGE_LOOKBACK} AND {week} - 1
+                  AND attempts + carries + targets > 0
+                  AND position IN {bt.POSITIONS}
+            )
+            SELECT
+                r.player_id,
+                r.player_name,
+                r.position,
+                {season} AS season,
+                {week} AS week,
+                r.team,
+                s.opponent_team
+            FROM recent r
+            JOIN schedules s
+              ON s.season = {season} AND s.week = {week}
+             AND s.team = r.team AND s.game_type = 'REG'
+            WHERE r.recency = 1
+            ORDER BY r.position, r.player_id
+            """
+        ).df()
+    finally:
+        con.close()
+
+    for column in OUTCOME_COLUMNS:
+        slate[column] = np.nan
+    return slate
 
 
 def _git_sha() -> str:

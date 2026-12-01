@@ -30,6 +30,7 @@ import tempfile
 from pathlib import Path
 
 import duckdb
+import numpy as np
 import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -59,7 +60,16 @@ FIXTURE = [
     ("B", 1, 3, 2, 6.0), ("B", 2, 4, 3, 8.0),
     ("B", 4, 5, 4, 20.0), ("B", 7, 6, 5, 30.0),
     ("C", 5, 2, 1, 4.0),
+    # D is on CCC, whose schedule stops at week 4, so a week 6 slate must
+    # exclude him: a team with no game that week has nothing to project.
+    ("D", 3, 4, 3, 9.0), ("D", 4, 5, 4, 11.0), ("D", 5, 6, 5, 13.0),
 ]
+
+# AAA plays every week; CCC's season stops after week 4.
+SCHEDULE = (
+    [("AAA", "BBB", week) for week in range(1, 9)]
+    + [("CCC", "BBB", week) for week in range(1, 5)]
+)
 
 
 def build_fixture(db_path: Path) -> None:
@@ -82,6 +92,7 @@ def build_fixture(db_path: Path) -> None:
             "wopr": 0.5,
             bt.TARGET: points,
         }
+        row["team"] = "CCC" if player == "D" else "AAA"
         row.update({column: 0 for column in ZERO_COLUMNS})
         rows.append(row)
 
@@ -94,11 +105,21 @@ def build_fixture(db_path: Path) -> None:
         ]
     )
 
+    schedules = pd.DataFrame(
+        [
+            {"season": 2024, "week": week, "game_type": "REG",
+             "team": team, "opponent_team": opponent, "is_home": True}
+            for team, opponent, week in SCHEDULE
+        ]
+    )
+
     con = duckdb.connect(str(db_path))
     con.register("mart_df", pd.DataFrame(rows))
     con.register("ecr_df", ecr)
+    con.register("sched_df", schedules)
     con.execute("CREATE TABLE mart_player_week AS SELECT * FROM mart_df")
     con.execute("CREATE TABLE ecr_weekly AS SELECT * FROM ecr_df")
+    con.execute("CREATE TABLE schedules AS SELECT * FROM sched_df")
     con.close()
 
 
@@ -234,6 +255,44 @@ def main() -> int:
         blob = __import__("json").dumps(proj.to_dict(orient="records"), default=float)
         check("no float32 expansion in JSON", "0000000" not in blob)
         check("no negative zero in JSON", "-0.0," not in blob and not blob.endswith("-0.0"))
+
+        print("\na synthesized slate matches what the real rows produce")
+        # The one place production and the backtest genuinely differ. The
+        # harness takes upcoming rows from the mart because the week happened;
+        # a projection targets a week with no mart row, so the slate is built.
+        # If the synthetic path computed features differently, every published
+        # projection would be computed unlike anything the backtest validated.
+        slate6 = fm.upcoming_slate(2024, 6, db_path)
+        on_slate = set(slate6["player_id"])
+        check("candidates come from the previous 3 weeks",
+              on_slate == {"A", "B", "C"}, str(sorted(on_slate)))
+        check("a team with no game that week is excluded", "D" not in on_slate)
+        check("opponent comes from the schedule",
+              set(slate6["opponent_team"]) == {"BBB"})
+        check("outcome columns are NaN, not zero",
+              bool(slate6[bt.TARGET].isna().all()))
+
+        # Rebuild week 4 as if it had not happened, and require identical
+        # features for the players present both ways.
+        t4 = int(df.loc[df["week"] == 4, "time_index"].iloc[0])
+        slate4 = fm.upcoming_slate(2024, 4, db_path)
+        rebuilt = bt.add_time_index(pd.concat(
+            [df[df["time_index"] < t4].drop(columns=["time_index"]), slate4],
+            ignore_index=True,
+        ))
+        real_f = fm.build_features(df).set_index(fm.KEYS)
+        syn_f = fm.build_features(rebuilt).set_index(fm.KEYS)
+        shared = [k for k in syn_f.index if k[2] == 4 and k in real_f.index]
+        check("the rebuilt week has rows to compare", len(shared) > 0,
+              f"{len(shared)} shared")
+        if shared:
+            x = real_f.loc[shared, fm.FEATURES].to_numpy(float)
+            y = syn_f.loc[shared, fm.FEATURES].to_numpy(float)
+            both_nan = np.isnan(x) & np.isnan(y)
+            same_nan = (np.isnan(x) == np.isnan(y)).all()
+            worst = float(np.abs(np.where(both_nan, 0.0, x - y)).max())
+            check("synthetic features are identical to the real ones",
+                  same_nan and worst <= 1e-12, f"max diff {worst:.1e}")
 
     print()
     if failures:

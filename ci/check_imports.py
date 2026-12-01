@@ -29,6 +29,7 @@ IMPORT_MODULES = [
     "ingestion.pull_pbp",
     "ingestion.pull_player_stats",
     "ingestion.pull_ecr",
+    "ingestion.pull_schedules",
     "ingestion.load_duckdb",
     "serving.build_serving_db",
     "serving.publish",
