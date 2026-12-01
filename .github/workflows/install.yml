@@ -63,13 +63,18 @@ jobs:
 
       - name: the agent's tools keep their promises
         # Everything about the agent's tools that needs no model to verify:
-        # which tables query_marts accepts and refuses, the 50 row cap, and
-        # what the rendered prompt tells the model. In this job rather than
-        # the pipeline one, since the agent is not a weekly job entry point.
+        # which tables query_marts accepts and refuses, the 50 row cap, what
+        # the rendered prompt tells the model, how rank_fantasy resolves a
+        # week and orders its rows, and that evidence capture records any
+        # tool's rows. In this job rather than the pipeline one, since the
+        # agent is not a weekly job entry point.
         #
         # Mutation tested. Removing the row cap, dropping mart_player_week
-        # from the whitelist, restoring "Data covers 1999 to 2025", and
-        # ignoring in_prompt each fail this step.
+        # from the whitelist, restoring "Data covers 1999 to 2025", ignoring
+        # in_prompt, ranking projections by the stored half PPR rank,
+        # inferring playoffs from the week number, dropping the tie breaker,
+        # capturing evidence only for named tools, and dropping the source
+        # from the evidence query each fail this step.
         run: python ci/check_agent_tools.py
 
       - name: a prefect flow actually runs

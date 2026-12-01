@@ -2,7 +2,7 @@
 from google.adk.agents import Agent
 
 from .semantic_layer import render_for_prompt
-from .tools import query_marts, get_definition, run_cpoe
+from .tools import query_marts, get_definition, run_cpoe, rank_fantasy
 
 INSTRUCTION = (
     "You are an NFL quarterback analyst. State only numbers you retrieved with a tool in THIS "
@@ -29,5 +29,5 @@ root_agent = Agent(
     model="gemini-2.5-flash-lite",
     description="Answers NFL quarterback questions over the DuckDB marts.",
     instruction=INSTRUCTION,
-    tools=[query_marts, get_definition, run_cpoe],
+    tools=[query_marts, get_definition, run_cpoe, rank_fantasy],
 )
