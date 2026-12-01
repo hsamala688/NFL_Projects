@@ -72,6 +72,68 @@ COUNTED_RELATIONS = ("mart_qb_season", "int_qb_plays", "mart_player_week")
 REGULAR_SEASON_WEEKS = 18
 
 
+# The projection rows also land in serving.duckdb as a table, so the agent and
+# the site read one computation rather than two that can drift (PLAN.md Phase
+# 5, decision D). season and week are on the table and not in stats.json,
+# whose row shape is frozen: the table states which week it projects, so the
+# agent reads "the upcoming week" from here instead of deriving the calendar
+# a second time.
+PROJECTION_TABLE = "fantasy_projection"
+
+# Explicit types, never inferred. A DataFrame round trip can land a column as
+# FLOAT, and a FLOAT reaches the agent as 21.450000762939453, which is the
+# Phase 2b bug arriving by yet another road.
+PROJECTION_SCHEMA = {
+    "season": "INTEGER",
+    "week": "INTEGER",
+    "player": "VARCHAR",
+    "player_id": "VARCHAR",
+    "team": "VARCHAR",
+    "opponent": "VARCHAR",
+    "position": "VARCHAR",
+    "proj_std": "DOUBLE",
+    "proj_half": "DOUBLE",
+    "proj_ppr": "DOUBLE",
+    "rank": "INTEGER",
+    "floor": "DOUBLE",
+    "ceiling": "DOUBLE",
+}
+assert list(PROJECTION_SCHEMA)[2:] == CONTRACT_COLUMNS, (
+    "fantasy_projection must carry the contract columns in contract order"
+)
+
+
+def write_projection_table(
+    con: duckdb.DuckDBPyConnection,
+    season: int,
+    week: int,
+    projections: dict[str, list[dict]],
+) -> int:
+    """
+    Replace fantasy_projection with this run's rows and return how many.
+
+    One transaction, so a failure leaves the previous table rather than an
+    empty one. Rows go in as query parameters rather than through a
+    DataFrame, so no type is ever inferred.
+    """
+    columns = ", ".join(f'"{name}" {sql_type}' for name, sql_type in PROJECTION_SCHEMA.items())
+    placeholders = ", ".join("?" for _ in PROJECTION_SCHEMA)
+    rows = [
+        (season, week, *(row[column] for column in CONTRACT_COLUMNS))
+        for position in POSITIONS
+        for row in projections[position]
+    ]
+    con.execute("BEGIN TRANSACTION")
+    try:
+        con.execute(f"CREATE OR REPLACE TABLE {PROJECTION_TABLE} ({columns})")
+        con.executemany(f"INSERT INTO {PROJECTION_TABLE} VALUES ({placeholders})", rows)
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+    return len(rows)
+
+
 def git_sha() -> str:
     """
     Short SHA of the commit that produced this run, or "unknown".
@@ -352,6 +414,18 @@ def main() -> int:
         )
     finally:
         con.close()
+
+    # After the read-only connection closes and before anything copies or
+    # uploads the file, through a connection of its own. Same rows object that
+    # goes into stats.json: one computation, two outputs. Nothing is caught,
+    # so a failed write aborts before the manifest pointer moves, like a
+    # failed projection does.
+    rw = duckdb.connect(str(args.serving_db))
+    try:
+        written = write_projection_table(rw, season, upcoming_week, projections)
+    finally:
+        rw.close()
+    print(f"  {PROJECTION_TABLE}: {written} rows for week {upcoming_week}")
 
     print(f"  qb_cpoe rows: {len(payload['qb_cpoe']):,}")
     print(
