@@ -3,34 +3,41 @@ Semantic layer for the NFL analyst agent.
 
 Single source of truth for what the agent knows about the schema before it
 writes a query. Authored as structured data, rendered to a prompt string by
-render_for_prompt(). The structured form is also importable directly, so the
-Phase 5 query critic can pull the view whitelist or filter rules without
-re-typing them.
+render_for_prompt(). The structured form is also importable directly, so tools
+and CI checks can pull the view whitelist or filter rules without re-typing
+them.
 
-Scope note: only mart_qb_season and int_qb_plays are exposed. stg_pbp is
-intentionally not queryable. It carries the full raw nflverse surface, which
-widens what the agent can get wrong, and everything the agent needs is already
-present in the two views below.
+Scope note: mart_qb_season, int_qb_plays, mart_player_week and
+fantasy_projection are exposed. stg_pbp is intentionally not queryable. It
+carries the full raw nflverse surface, which widens what the agent can get
+wrong, and everything the agent needs is already present in the views below.
 
-Ranges below are the observed min/max over the 1999 to 2025 data, taken from
-DuckDB SUMMARIZE. Re-run SUMMARIZE after ingesting a new season to refresh them.
+Ranges are documentation: observed min/max, taken by query rather than
+SUMMARIZE, which overflows on mart_player_week's NaN share columns. Only a
+column's meaning reaches the prompt, so a meaning must never name an end year.
+"Data covers 1999 to 2025" once told the agent the 2026 season did not exist.
+
+Columns marked in_prompt False are left out of the rendered prompt to keep it
+small, since it is paid on every model call. They stay in COLUMNS, so queries
+can use them and get_definition still finds them.
 """
 
 # Views the agent is allowed to read. query_marts rejects anything else.
-QUERYABLE_VIEWS = ["mart_qb_season", "int_qb_plays"]
+QUERYABLE_VIEWS = ["mart_qb_season", "int_qb_plays", "mart_player_week", "fantasy_projection"]
 
 
 # Column dictionary: view -> column -> metadata.
 #   meaning: plain English
 #   type: SQL/python type
-#   range: observed range over 1999 to 2025 (from SUMMARIZE)
+#   range: observed min/max, documentation only (see the module docstring)
+#   in_prompt: False keeps a column out of the rendered prompt (default True)
 #   renamed_from: the raw nflverse column it was renamed from, where applicable
 COLUMNS = {
     "mart_qb_season": {
         "season": {
-            "meaning": "NFL season year. Data covers 1999 to 2025.",
+            "meaning": "NFL season year, 1999 through the current season.",
             "type": "int",
-            "range": "1999 to 2025",
+            "range": "1999 to 2026",
         },
         "passer_player_id": {
             "meaning": "nflverse unique player id (GSIS id) for the quarterback.",
@@ -113,12 +120,12 @@ COLUMNS = {
         "game_id": {
             "meaning": "Unique game identifier (e.g. 2025_01_DEN_SEA).",
             "type": "string",
-            "range": "one value per game (approx 5,158 games, 1999 to 2025)",
+            "range": "one value per game",
         },
         "season": {
-            "meaning": "NFL season year. Data covers 1999 to 2025.",
+            "meaning": "NFL season year, 1999 through the current season.",
             "type": "int",
-            "range": "1999 to 2025",
+            "range": "1999 to 2026",
         },
         "week": {
             "meaning": "Regular-season week.",
@@ -237,6 +244,284 @@ COLUMNS = {
             "range": "{short, medium, long}",
         },
     },
+    "mart_player_week": {
+        "player_id": {
+            "meaning": "nflverse GSIS id (e.g. 00-0036442), the stable player key. Group and join on this, never on player_name.",
+            "type": "string",
+            "range": "one value per player",
+        },
+        "player_name": {
+            "meaning": "Full display name (e.g. Ja'Marr Chase). Neither unique nor stable across seasons. mart_qb_season abbreviates instead (J.Burrow).",
+            "type": "string",
+            "range": "display only",
+        },
+        "position": {
+            "meaning": "QB, RB, WR or TE. The mart holds only these four.",
+            "type": "string",
+            "range": "QB, RB, WR, TE",
+        },
+        "season": {
+            "meaning": "NFL season year, 1999 through the current season.",
+            "type": "int",
+            "range": "1999 to 2026",
+        },
+        "week": {
+            "meaning": "Week within the season. A week number alone does not say regular season or playoffs; season_type does.",
+            "type": "int",
+            "range": "1 to 22",
+        },
+        "season_type": {
+            "meaning": "'REG' for the regular season, 'POST' for the playoffs.",
+            "type": "string",
+            "range": "REG, POST",
+        },
+        "game_id": {
+            "meaning": "nflverse game id, season_week_away_home (e.g. 2026_12_WAS_ARI).",
+            "type": "string",
+            "range": "one value per game",
+            "in_prompt": False,
+        },
+        "team": {
+            "meaning": "The player's team abbreviation that week.",
+            "type": "string",
+            "range": "32 current abbreviations",
+        },
+        "opponent_team": {
+            "meaning": "The opposing team's abbreviation that week.",
+            "type": "string",
+            "range": "32 current abbreviations",
+        },
+        "completions": {
+            "meaning": "Completed passes that week.",
+            "type": "int",
+            "range": "0 to 47",
+        },
+        "attempts": {
+            "meaning": "Pass attempts that week.",
+            "type": "int",
+            "range": "0 to 69",
+        },
+        "passing_yards": {
+            "meaning": "Passing yards that week.",
+            "type": "int",
+            "range": "-7 to 527",
+        },
+        "passing_tds": {
+            "meaning": "Passing touchdowns that week.",
+            "type": "int",
+            "range": "0 to 7",
+        },
+        "passing_interceptions": {
+            "meaning": "Interceptions thrown that week.",
+            "type": "int",
+            "range": "0 to 7",
+        },
+        "sacks_suffered": {
+            "meaning": "Times sacked that week.",
+            "type": "int",
+            "range": "0 to 12",
+            "in_prompt": False,
+        },
+        "passing_air_yards": {
+            "meaning": "Air yards on all pass attempts that week, complete or not.",
+            "type": "int",
+            "range": "-29 to 770",
+            "in_prompt": False,
+        },
+        "passing_first_downs": {
+            "meaning": "First downs gained by passing that week.",
+            "type": "int",
+            "range": "0 to 29",
+            "in_prompt": False,
+        },
+        "passing_epa": {
+            "meaning": "Expected points added on the player's dropbacks that week. Null when the player did not pass.",
+            "type": "float",
+            "range": "-36.8 to 36.3, null on 88% of rows",
+            "in_prompt": False,
+        },
+        "passing_cpoe": {
+            "meaning": "nflverse completion percentage over expectation for the week, in percentage points. Null when the player did not pass. Not the project's model_cpoe.",
+            "type": "float",
+            "range": "-89.5 to 77.1, null on 91% of rows",
+            "in_prompt": False,
+        },
+        "carries": {
+            "meaning": "Rushing attempts that week.",
+            "type": "int",
+            "range": "0 to 43",
+        },
+        "rushing_yards": {
+            "meaning": "Rushing yards that week.",
+            "type": "int",
+            "range": "-34 to 296",
+        },
+        "rushing_tds": {
+            "meaning": "Rushing touchdowns that week.",
+            "type": "int",
+            "range": "0 to 6",
+        },
+        "rushing_first_downs": {
+            "meaning": "First downs gained by rushing that week.",
+            "type": "int",
+            "range": "0 to 15",
+            "in_prompt": False,
+        },
+        "rushing_epa": {
+            "meaning": "Expected points added on the player's rushes that week. Null when the player did not rush.",
+            "type": "float",
+            "range": "-18.7 to 17.9, null on 64% of rows",
+            "in_prompt": False,
+        },
+        "targets": {
+            "meaning": "Times the player was thrown to that week.",
+            "type": "int",
+            "range": "0 to 28",
+        },
+        "receptions": {
+            "meaning": "Catches that week. The only input that differs between the three scoring formats.",
+            "type": "int",
+            "range": "0 to 21",
+        },
+        "receiving_yards": {
+            "meaning": "Receiving yards that week.",
+            "type": "int",
+            "range": "-22 to 329",
+        },
+        "receiving_tds": {
+            "meaning": "Receiving touchdowns that week.",
+            "type": "int",
+            "range": "0 to 4",
+        },
+        "receiving_air_yards": {
+            "meaning": "Air yards on passes thrown to the player that week, caught or not.",
+            "type": "int",
+            "range": "-70 to 414",
+            "in_prompt": False,
+        },
+        "receiving_first_downs": {
+            "meaning": "First downs gained by receiving that week.",
+            "type": "int",
+            "range": "0 to 16",
+            "in_prompt": False,
+        },
+        "receiving_epa": {
+            "meaning": "Expected points added on passes thrown to the player that week. Null when the player was not targeted.",
+            "type": "float",
+            "range": "-21.0 to 23.3, null on 29% of rows",
+            "in_prompt": False,
+        },
+        "target_share": {
+            "meaning": "Share of the team's targets that week, as a fraction (0.25 means 25%). NaN on many rows before 2020; see the filter rules.",
+            "type": "float",
+            "range": "0 to 1, NaN on 30,738 rows, all before 2020",
+        },
+        "air_yards_share": {
+            "meaning": "Share of the team's air yards that week, as a fraction. NaN on many rows before 2020.",
+            "type": "float",
+            "range": "fraction, NaN on 23,108 rows and inf on 3, all before 2020",
+            "in_prompt": False,
+        },
+        "wopr": {
+            "meaning": "Weighted Opportunity Rating, a receiver usage measure: 1.5 x target share plus 0.7 x air yards share. NaN on many rows before 2020.",
+            "type": "float",
+            "range": "NaN on 38,334 rows and inf on 3, all before 2020",
+            "in_prompt": False,
+        },
+        "racr": {
+            "meaning": "Receiver Air Conversion Ratio: receiving yards divided by receiving air yards.",
+            "type": "float",
+            "range": "-102 to 150, null on 31% of rows",
+            "in_prompt": False,
+        },
+        "fumbles_lost": {
+            "meaning": "Fumbles lost on sacks, rushes and receptions combined. Scored negatively in every format.",
+            "type": "int",
+            "range": "0 to 4",
+        },
+        "fpts_std": {
+            "meaning": "Fantasy points that week, standard scoring (no points per reception).",
+            "type": "float",
+            "range": "-7.34 to 55.4",
+        },
+        "fpts_half_ppr": {
+            "meaning": "Fantasy points that week, half PPR: fpts_std plus 0.5 per reception.",
+            "type": "float",
+            "range": "-7.34 to 56.4",
+        },
+        "fpts_ppr": {
+            "meaning": "Fantasy points that week, full PPR: fpts_std plus 1 per reception.",
+            "type": "float",
+            "range": "-7.34 to 62.1",
+        },
+    },
+    "fantasy_projection": {
+        "season": {
+            "meaning": "The season these projections are for.",
+            "type": "int",
+            "range": "the current season",
+        },
+        "week": {
+            "meaning": "The week these projections are for. The table holds exactly one week: the upcoming one.",
+            "type": "int",
+            "range": "one week",
+        },
+        "player": {
+            "meaning": "Full display name, as in mart_player_week.player_name. Display only.",
+            "type": "string",
+            "range": "display only",
+        },
+        "player_id": {
+            "meaning": "nflverse GSIS id. Joins to mart_player_week.player_id.",
+            "type": "string",
+            "range": "one value per player",
+        },
+        "team": {
+            "meaning": "The player's team abbreviation.",
+            "type": "string",
+            "range": "32 current abbreviations",
+        },
+        "opponent": {
+            "meaning": "The opponent this week.",
+            "type": "string",
+            "range": "32 current abbreviations",
+        },
+        "position": {
+            "meaning": "QB, RB, WR or TE.",
+            "type": "string",
+            "range": "QB, RB, WR, TE",
+        },
+        "proj_std": {
+            "meaning": "Projected fantasy points, standard scoring.",
+            "type": "float",
+            "range": "0.61 to 22.45 in week 13 of 2026",
+        },
+        "proj_half": {
+            "meaning": "Projected fantasy points, half PPR.",
+            "type": "float",
+            "range": "0.76 to 24.65 in week 13 of 2026",
+        },
+        "proj_ppr": {
+            "meaning": "Projected fantasy points, full PPR.",
+            "type": "float",
+            "range": "0.91 to 26.85 in week 13 of 2026",
+        },
+        "rank": {
+            "meaning": "Rank within position by proj_half, 1 is best. It does not follow proj_ppr or proj_std; for those formats, order by that column instead.",
+            "type": "int",
+            "range": "1 to 136",
+        },
+        "floor": {
+            "meaning": "Low end of the projection interval, the model's 10th percentile, in half PPR points. Can be below zero.",
+            "type": "float",
+            "range": "-0.91 to 6.59 in week 13 of 2026",
+        },
+        "ceiling": {
+            "meaning": "High end of the projection interval, the model's 90th percentile, in half PPR points.",
+            "type": "float",
+            "range": "1.74 to 36.13 in week 13 of 2026",
+        },
+    },
 }
 
 
@@ -260,6 +545,23 @@ FILTER_RULES = [
     "yards_after_catch is null on non-completions and completion_pct_over_expected is null on a "
     "small share of plays. SQL AVG ignores nulls, but COUNT(*) and COUNT(column) will differ on "
     "these columns. Use AVG for means and be explicit about the denominator when counting.",
+    "mart_player_week has one row per player per game week; its grain is (player_id, season, week). "
+    "There is no season-level fantasy table, so sum or average over weeks for season totals.",
+    "Use season_type to separate the regular season from the playoffs, never the week number. "
+    "Regular seasons ran 17 weeks before 2021, so week 18 is a playoff week in those seasons. "
+    "Fantasy questions mean season_type = 'REG' unless the user asks about the playoffs.",
+    "player_name in mart_player_week is neither unique nor stable. Group by and join on player_id, "
+    "and carry player_name only for display.",
+    "The three scoring columns differ only by points per reception: fpts_half_ppr = fpts_std + 0.5 x "
+    "receptions and fpts_ppr = fpts_std + receptions. Use the format the question names, and say which "
+    "one you used.",
+    "target_share, air_yards_share and wopr are NaN on many rows before 2020, and DuckDB sorts NaN above "
+    "every number. Add isfinite(column) to the WHERE clause before ranking or averaging any of them.",
+    "fantasy_projection holds projections for one week only, the upcoming one, stated in its season and "
+    "week columns. A projection is not a result: never present proj_* as points a player scored. To "
+    "compare a projection with recent form, join to mart_player_week on player_id.",
+    "query_marts returns at most 50 rows. When a result is truncated, aggregate in SQL or use ORDER BY "
+    "with LIMIT rather than asking for everything.",
 ]
 
 
@@ -315,8 +617,15 @@ def render_for_prompt() -> str:
     for view, cols in COLUMNS.items():
         lines.append(f"\n## {view}")
         for name, meta in cols.items():
+            if not meta.get("in_prompt", True):
+                continue
             rename = f" (renamed from {meta['renamed_from']})" if "renamed_from" in meta else ""
             lines.append(f"- {name}{rename}: {meta['meaning']} ")
+        hidden = [name for name, meta in cols.items() if not meta.get("in_prompt", True)]
+        if hidden:
+            lines.append(
+                f"- Also queryable, described by get_definition: {', '.join(hidden)}"
+            )
 
     lines.append("\n## Filter rules")
     lines += [f"- {rule}" for rule in FILTER_RULES]
