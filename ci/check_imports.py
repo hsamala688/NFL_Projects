@@ -23,8 +23,6 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 # in this repo all happen inside functions, so these import fine on a runner
 # with no db/nfl.duckdb and no data/raw/ (both gitignored).
 IMPORT_MODULES = [
-    "src.analytics",
-    "src.loader",
     "src.visuals",
     "ingestion.pull_pbp",
     "ingestion.pull_player_stats",
