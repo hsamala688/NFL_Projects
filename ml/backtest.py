@@ -297,26 +297,6 @@ def walk_forward(
     return pd.concat(out, ignore_index=True)
 
 
-class HistoryMean:
-    """
-    Predicts the mean of all history, per position. Not a baseline worth
-    reporting, it exists to exercise the harness end to end.
-    """
-
-    name = "history_mean"
-
-    def __init__(self):
-        self._by_position = {}
-        self._overall = 0.0
-
-    def fit(self, history: pd.DataFrame) -> None:
-        self._overall = history[TARGET].mean()
-        self._by_position = history.groupby("position")[TARGET].mean().to_dict()
-
-    def predict(self, upcoming: pd.DataFrame) -> pd.Series:
-        return upcoming["position"].map(self._by_position).fillna(self._overall)
-
-
 class Last3Appearances:
     """
     Predicts a player's mean half-PPR over his last 3 appearances this season.

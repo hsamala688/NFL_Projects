@@ -1,43 +1,50 @@
-import hmac
+import asyncio
 import logging
+import os
+from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Security
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.security import APIKeyHeader
 
 from agent.respond import ask_async, AnalystResponse
 from backend import cache
-from backend.config import AGENT_API_KEY, FRONTEND_ORIGINS
+from backend.config import FRONTEND_ORIGINS
 from backend.schemas import AskRequest
+from backend.serving_sync import ServingDB
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="NFL Analyst API", docs_url=None, redoc_url=None)
+# Who may call this service is decided by Cloud Run, not here. It is deployed
+# with --no-allow-unauthenticated and roles/run.invoker granted to the edge's
+# service account alone, so Google checks the caller's ID token before a
+# request reaches this process. The shared X-API-Key this file used to check
+# was a second, weaker copy of that rule, and a secret to rotate.
+serving_db = ServingDB(os.environ.get("ARTIFACT_BUCKET"))
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    # Load the current run before taking traffic, so a cold start's first
+    # question is not the one that pays for the download.
+    await asyncio.to_thread(serving_db.ensure_fresh)
+    yield
+
+
+app = FastAPI(title="NFL Analyst API", docs_url=None, redoc_url=None, lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=FRONTEND_ORIGINS,
     allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type", "X-API-Key"],
+    allow_headers=["Content-Type"],
 )
 
-_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
-
-async def _require_api_key(api_key: str | None = Security(_api_key_header)) -> None:
-    # compare_digest, not !=, so the time a wrong key takes to reject does
-    # not reveal how many of its leading characters were right.
-    if not AGENT_API_KEY or not api_key or not hmac.compare_digest(
-        api_key.encode(), AGENT_API_KEY.encode()
-    ):
-        raise HTTPException(status_code=403, detail="Forbidden")
-
-
-_AUTH = [Security(_require_api_key)]
-
-
-@app.post("/ask", response_model=AnalystResponse, dependencies=_AUTH)
+@app.post("/ask", response_model=AnalystResponse)
 async def ask(request: AskRequest) -> AnalystResponse:
+    await asyncio.to_thread(serving_db.ensure_fresh)
+    if not serving_db.ready:
+        raise HTTPException(status_code=503, detail="Data not loaded yet.")
     try:
         return await ask_async(request.question)
     except Exception as exc:
@@ -51,12 +58,12 @@ async def ask(request: AskRequest) -> AnalystResponse:
         raise HTTPException(status_code=500, detail="An error occurred processing your question.")
 
 
-@app.get("/demo/questions", dependencies=_AUTH)
+@app.get("/demo/questions")
 async def demo_questions() -> list[str]:
     return cache.questions()
 
 
-@app.post("/demo/ask", response_model=AnalystResponse, dependencies=_AUTH)
+@app.post("/demo/ask", response_model=AnalystResponse)
 async def demo_ask(request: AskRequest) -> AnalystResponse:
     cached = cache.lookup(request.question)
     if cached is None:

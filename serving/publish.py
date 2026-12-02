@@ -48,6 +48,7 @@ from ml.predict import (  # noqa: E402
     compute_qb_cpoe,
     prepare_features,
 )
+from serving.precompute import build_answers  # noqa: E402
 
 SERVING_DB = REPO_ROOT / "db" / "serving.duckdb"
 
@@ -55,6 +56,10 @@ SERVING_DB = REPO_ROOT / "db" / "serving.duckdb"
 # refuses any other value rather than rendering fields it cannot interpret,
 # so bumping this without bumping that one degrades to the last good payload.
 SCHEMA_VERSION = 1
+
+# Pre-computed /api/ask answers, beside stats.json in the run directory. Its
+# shape is PLAN.md section 2's "Shape of answers.json".
+ANSWERS_OBJECT = "answers.json"
 
 # Reserved by the contract, filled in Phase 4. The edge never parses this key,
 # so shipping the empty shape now costs nothing and means a consumer can code
@@ -309,7 +314,10 @@ def to_json(obj: dict) -> str:
 
 
 def write_local(
-    payload: dict, out_dir: Path, serving_db: Path | None = None
+    payload: dict,
+    out_dir: Path,
+    serving_db: Path | None = None,
+    answers: dict | None = None,
 ) -> tuple[Path, Path]:
     """
     Write the same two objects to a local directory, same relative layout.
@@ -327,6 +335,9 @@ def write_local(
     if serving_db is not None:
         shutil.copyfile(serving_db, run_dir / serving_db.name)
 
+    if answers is not None:
+        (run_dir / ANSWERS_OBJECT).write_text(to_json(answers))
+
     pointer_dir = out_dir / "latest"
     pointer_dir.mkdir(parents=True, exist_ok=True)
     pointer_path = pointer_dir / "manifest.json"
@@ -336,7 +347,10 @@ def write_local(
 
 
 def publish_to_gcs(
-    bucket_name: str, payload: dict, serving_db: Path | None = None
+    bucket_name: str,
+    payload: dict,
+    serving_db: Path | None = None,
+    answers: dict | None = None,
 ) -> tuple[str, str]:
     """
     Upload the payload, then the pointer. Order is the whole point.
@@ -363,6 +377,17 @@ def publish_to_gcs(
         db_blob = bucket.blob(db_object)
         db_blob.cache_control = "no-store"
         db_blob.upload_from_filename(str(serving_db), content_type="application/octet-stream")
+
+    # Optional, and before the pointer like everything else in the run. The
+    # edge loads it in the same refresh as stats.json and never re-reads a run
+    # whose pointer has not changed, so an answers.json written after the
+    # pointer would go unseen for the whole week.
+    if answers is not None:
+        answers_blob = bucket.blob(manifest["artifact_path"].strip("/") + "/" + ANSWERS_OBJECT)
+        answers_blob.cache_control = "no-store"
+        answers_blob.upload_from_string(
+            to_json(answers), content_type="application/json"
+        )
 
     # Only now the pointer, and never cached: the edge polls it every 5 minutes
     # and a cached copy would hide a fresh run for as long as the TTL.
@@ -441,6 +466,17 @@ def main() -> int:
         rw.close()
     print(f"  {PROJECTION_TABLE}: {written} rows for week {upcoming_week}")
 
+    # After the projection table, because rank_fantasy answers "next week"
+    # questions from it, and before any upload, so answers.json lands ahead of
+    # the pointer. Opposite failure policy to everything above: this is
+    # optional enrichment, so it can only ever cost the week its suggestions.
+    try:
+        answers = build_answers(season, completed_week, upcoming_week, args.serving_db)
+    except Exception as exc:  # noqa: BLE001 - never fails the run
+        print(f"  pre-compute failed, publishing without answers: {exc}")
+        answers = None
+    print(f"  {ANSWERS_OBJECT}: {len(answers['answers']) if answers else 0} answers")
+
     print(f"  qb_cpoe rows: {len(payload['qb_cpoe']):,}")
     print(
         "  fantasy_projections: "
@@ -448,12 +484,16 @@ def main() -> int:
     )
 
     if args.out_dir:
-        stats_path, pointer_path = write_local(payload, args.out_dir, args.serving_db)
+        stats_path, pointer_path = write_local(
+            payload, args.out_dir, args.serving_db, answers
+        )
         print(f"  wrote {stats_path}")
         print(f"  wrote {pointer_path}  (pointer, last)")
 
     if args.bucket:
-        stats_uri, pointer_uri = publish_to_gcs(args.bucket, payload, args.serving_db)
+        stats_uri, pointer_uri = publish_to_gcs(
+            args.bucket, payload, args.serving_db, answers
+        )
         print(f"  uploaded {stats_uri}")
         print(f"  uploaded {pointer_uri}  (pointer, last)")
 

@@ -76,8 +76,6 @@ FEATURES = [
     "is_QB", "is_RB", "is_TE", "is_WR",
 ]
 
-TARGETS = {"half_ppr": bt.TARGET, "receptions": "receptions"}
-
 # Mirrors ml/backtest.py's own filter window, so the projected population is
 # the one the model was scored on rather than a different slice.
 USAGE_LOOKBACK = bt.USAGE_LOOKBACK_WEEKS
