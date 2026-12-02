@@ -3,16 +3,9 @@
 # a pin shared by the pipeline and the apps is edited in exactly one place.
 -r requirements-pipeline.txt
 
-# Agent: the ADK analyst and its SQL validation
-google-adk==2.2.0
-google-genai==2.8.0
-sqlglot==30.11.0
-python-dotenv==1.2.2
-
-# Backend: the FastAPI service in front of the agent
-fastapi==0.136.3
-uvicorn==0.48.0
-pydantic==2.13.4
+# The agent and its FastAPI service live in requirements-pipeline.txt since
+# Phase 6: the pipeline image also runs the nfl-agent service and the weekly
+# pre-compute stage, so they need the same pins.
 
 # Dashboard and notebooks
 streamlit==1.58.0

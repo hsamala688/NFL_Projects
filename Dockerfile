@@ -55,6 +55,11 @@ COPY nfl_analytics/ nfl_analytics/
 COPY serving/ serving/
 COPY ml/ ml/
 COPY flows/ flows/
+# Since Phase 6 the same image serves the agent: publish.py pre-computes
+# answers.json with it, and the nfl-agent service starts it with
+#   --command=uvicorn --args=backend.main:app,--host=0.0.0.0,--port=8080
+COPY agent/ agent/
+COPY backend/ backend/
 
 # agent/ and src/ are deliberately absent. Nothing the job runs imports them,
 # and agent/ needs google-adk, sqlglot and python-dotenv, which this image does
