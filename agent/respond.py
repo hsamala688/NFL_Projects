@@ -35,6 +35,40 @@ class AnalystResponse(BaseModel):
     caveats: str
 
 
+def week_context() -> str:
+    """
+    One line saying which weeks the data covers, prepended to every question.
+
+    The tools take explicit week numbers, and the instruction tells the model
+    to look up "next week" with query_marts rather than assume it. It did not:
+    asked for "next week" on 2026-12-01 it refused, and the first answers.json
+    published two refusals. Stating the weeks costs no tool call and no model
+    call, and it is read from the same serving.duckdb the tools query, so it
+    can never disagree with them.
+
+    Returns "" if the database cannot say, so a question still goes through.
+    """
+    import duckdb
+
+    from agent import tools
+
+    try:
+        with duckdb.connect(
+            str(tools._DB_PATH), read_only=True, config={"enable_external_access": False}
+        ) as con:
+            season, completed = con.execute(
+                "SELECT season, max(week) FROM mart_player_week WHERE season_type = 'REG' "
+                "AND season = (SELECT max(season) FROM mart_player_week) GROUP BY season"
+            ).fetchone()
+            projected = tools._projection_week(con)
+    except Exception:  # noqa: BLE001 - context is a hint, never a reason to fail
+        return ""
+    line = f"Data context: the current season is {season}. The latest regular season week with results is week {completed}."
+    if projected:
+        line += f" The upcoming week, which has projections, is week {projected[1]} of {projected[0]}."
+    return line
+
+
 def _evidence_for(tool_name: str, args: dict, result: Any) -> EvidenceRow | None:
     """
     Evidence is any successful tool result that carries rows, whatever the tool.
@@ -57,6 +91,12 @@ def _evidence_for(tool_name: str, args: dict, result: Any) -> EvidenceRow | None
     return EvidenceRow(tool=tool_name, query=query, rows=result["rows"])
 
 
+_NUDGE = (
+    "Write your answer to my question now, using only the tool results above. "
+    "End with the CONFIDENCE and CAVEATS lines."
+)
+
+
 async def ask_with_usage(question: str) -> tuple[AnalystResponse, dict[str, int]]:
     """
     Run the agent once and return the response plus its token usage.
@@ -73,63 +113,79 @@ async def ask_with_usage(question: str) -> tuple[AnalystResponse, dict[str, int]
         app_name="nfl_analyst", user_id="cli"
     )
 
+    context = week_context()
     message = genai_types.Content(
         role="user",
-        parts=[genai_types.Part(text=question)],
+        parts=[genai_types.Part(text=f"{context}\n\n{question}" if context else question)],
     )
 
     pending_calls: dict[str, tuple[str, dict]] = {}
     tool_calls: list[ToolCallRecord] = []
     evidence: list[EvidenceRow] = []
-    raw_answer = ""
     # One usage_metadata per model call. Thought tokens are billed as output,
     # so they count toward output_tokens even though flash-lite rarely uses
     # them.
     usage = {"model_calls": 0, "prompt_tokens": 0, "output_tokens": 0}
 
-    async for event in runner.run_async(
-        user_id="cli",
-        session_id=session.id,
-        new_message=message,
-    ):
-        um = event.usage_metadata
-        if um:
-            usage["model_calls"] += 1
-            usage["prompt_tokens"] += um.prompt_token_count or 0
-            usage["output_tokens"] += (um.candidates_token_count or 0) + (
-                um.thoughts_token_count or 0
-            )
+    async def run(msg: genai_types.Content) -> str:
+        """One turn of the agent: record calls, evidence and usage, return its text."""
+        text = ""
+        async for event in runner.run_async(
+            user_id="cli",
+            session_id=session.id,
+            new_message=msg,
+        ):
+            um = event.usage_metadata
+            if um:
+                usage["model_calls"] += 1
+                usage["prompt_tokens"] += um.prompt_token_count or 0
+                usage["output_tokens"] += (um.candidates_token_count or 0) + (
+                    um.thoughts_token_count or 0
+                )
 
-        for fc in event.get_function_calls():
-            args = fc.args or {}
-            call_id = fc.id or f"{fc.name}_{len(pending_calls)}"
-            pending_calls[call_id] = (fc.name, args)
-            tool_calls.append(ToolCallRecord(tool=fc.name, inputs=args))
+            for fc in event.get_function_calls():
+                args = fc.args or {}
+                call_id = fc.id or f"{fc.name}_{len(pending_calls)}"
+                pending_calls[call_id] = (fc.name, args)
+                tool_calls.append(ToolCallRecord(tool=fc.name, inputs=args))
 
-        for fr in event.get_function_responses():
-            result = fr.response or {}
-            call_id = fr.id
-            if call_id and call_id in pending_calls:
-                tool_name, args = pending_calls.pop(call_id)
-            else:
-                tool_name = fr.name
-                args = {}
+            for fr in event.get_function_responses():
+                result = fr.response or {}
+                call_id = fr.id
+                if call_id and call_id in pending_calls:
+                    tool_name, args = pending_calls.pop(call_id)
+                else:
+                    tool_name = fr.name
+                    args = {}
 
-            ev = _evidence_for(tool_name, args, result)
-            if ev is not None:
-                evidence.append(ev)
-                # run_cpoe also reports how many plays it scored, which belongs
-                # on the call record rather than in the evidence rows.
-                if "play_count" in result:
-                    for tc in reversed(tool_calls):
-                        if tc.tool == tool_name and tc.inputs == args:
-                            tc.play_count = result["play_count"]
-                            break
+                ev = _evidence_for(tool_name, args, result)
+                if ev is not None:
+                    evidence.append(ev)
+                    # run_cpoe also reports how many plays it scored, which belongs
+                    # on the call record rather than in the evidence rows.
+                    if "play_count" in result:
+                        for tc in reversed(tool_calls):
+                            if tc.tool == tool_name and tc.inputs == args:
+                                tc.play_count = result["play_count"]
+                                break
 
-        if event.is_final_response() and event.content:
-            for part in event.content.parts or []:
-                if part.text:
-                    raw_answer += part.text
+            if event.is_final_response() and event.content:
+                for part in event.content.parts or []:
+                    if part.text:
+                        text += part.text
+        return text
+
+    raw_answer = await run(message)
+
+    # gemini-2.5-flash-lite sometimes ends its turn after a tool result with
+    # no parts at all: finish reason STOP, no text, no further call. Seen on
+    # 2026-12-01 for the wide receiver question in the Job and again locally
+    # for running backs, each with its rows already in hand. One nudge in the
+    # same session, so the model still has
+    # those rows, costs one call and only when this happens. Evidence is the
+    # condition: an empty turn with nothing retrieved has nothing to write up.
+    if not raw_answer.strip() and evidence:
+        raw_answer = await run(genai_types.Content(role="user", parts=[genai_types.Part(text=_NUDGE)]))
 
     answer, confidence, caveats = _parse_response(raw_answer.strip())
 

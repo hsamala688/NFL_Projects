@@ -24,15 +24,32 @@ from typing import Callable
 
 ANSWERS_SCHEMA_VERSION = 1
 
-# Worded relative to the run ("this season", "next week"), so the same list
-# stays meaningful every week without editing. One per tool path the agent
-# has, so the suggestions show what it can do.
-QUESTIONS = [
-    "Who are the top 10 quarterbacks by model CPOE this season?",
-    "Who are the top 10 projected half-PPR running backs for next week?",
-    "Who are the top 10 projected half-PPR wide receivers for next week?",
-    "Which tight ends scored the most PPR points last week?",
-]
+# One per tool path the agent has, so the suggestions show what it can do.
+#
+# They name their weeks. The first list said "next week" and "last week",
+# and on 2026-12-01 the agent refused both and published the refusals. The
+# agent is now told the weeks (agent.respond.week_context), but a question a
+# visitor clicks should not depend on that, and "week 13" also tells them
+# exactly what they are about to read.
+def questions(season: int, completed_week: int, upcoming_week: int) -> list[str]:
+    return [
+        f"Who are the top 10 quarterbacks by model CPOE in the {season} season?",
+        f"Who are the top 10 projected half-PPR running backs for week {upcoming_week}?",
+        f"Who are the top 10 projected half-PPR wide receivers for week {upcoming_week}?",
+        f"Which tight ends scored the most PPR points in week {completed_week}?",
+    ]
+
+
+def _has_evidence(response: dict) -> bool:
+    """
+    True when the answer rests on at least one row a tool returned.
+
+    The gate that keeps a non-answer out of answers.json. A refusal ("I cannot
+    determine next week") is a well-formed response with an answer string, so
+    checking for an answer let two of them through on 2026-12-01. Every one of
+    the questions above is answered from rows, so no rows means no answer.
+    """
+    return any(e.get("rows") for e in response.get("evidence") or [])
 
 
 def _is_quota_error(exc: Exception) -> bool:
@@ -64,11 +81,12 @@ def _default_ask(serving_db: Path) -> Callable[[str], dict] | None:
 def build_answers(
     season: int,
     completed_week: int,
+    upcoming_week: int,
     serving_db: Path,
     ask: Callable[[str], dict] | None = None,
 ) -> dict | None:
     """
-    Answer QUESTIONS and return the answers.json document, or None.
+    Answer this run's questions and return the answers.json document, or None.
 
     None means nothing to publish: no key, or every question failed. A partial
     set is published, since each answer stands on its own. A quota error stops
@@ -80,7 +98,7 @@ def build_answers(
             return None
 
     answers = []
-    for question in QUESTIONS:
+    for question in questions(season, completed_week, upcoming_week):
         try:
             response = ask(question)
         except Exception as exc:  # noqa: BLE001 - this stage never fails the run
@@ -91,6 +109,10 @@ def build_answers(
             continue
         if not isinstance(response, dict) or not response.get("answer"):
             print(f"  pre-compute returned no answer for {question!r}, skipping")
+            continue
+        if not _has_evidence(response):
+            print(f"  pre-compute answer for {question!r} has no evidence rows, skipping: "
+                  f"{str(response.get('answer'))[:120]!r}")
             continue
         answers.append({"question": question, "response": response})
 
