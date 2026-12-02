@@ -3,42 +3,7 @@ import type { AnalystResponse, EvidenceRow, ToolCallRecord } from './types'
 import { askLive, fetchDemoQuestions } from './api'
 import './App.css'
 
-const SESSION_KEY = 'nfl_api_key'
-
-function PasswordGate({ onUnlock }: { onUnlock: (key: string) => void }) {
-  const [value, setValue] = useState('')
-  const [error, setError] = useState(false)
-
-  function submit(e: React.FormEvent) {
-    e.preventDefault()
-    if (!value.trim()) return
-    onUnlock(value.trim())
-    setError(false)
-  }
-
-  return (
-    <div className="gate">
-      <h1>NFL Analyst</h1>
-      <p className="subtitle">Enter the access password to continue.</p>
-      <form onSubmit={submit} className="gate-form">
-        <input
-          type="password"
-          value={value}
-          onChange={(e) => { setValue(e.target.value); setError(false) }}
-          placeholder="Password"
-          autoFocus
-        />
-        <button type="submit" disabled={!value.trim()}>Unlock</button>
-      </form>
-      {error && <p className="gate-error">Wrong password. Try again.</p>}
-    </div>
-  )
-}
-
 export default function App() {
-  const [apiKey, setApiKey] = useState<string | null>(
-    () => sessionStorage.getItem(SESSION_KEY)
-  )
   const [demoQuestions, setDemoQuestions] = useState<string[]>([])
   const [question, setQuestion] = useState('')
   const [result, setResult] = useState<AnalystResponse | null>(null)
@@ -46,22 +11,8 @@ export default function App() {
   const [loading, setLoading] = useState(false)
 
   useEffect(() => {
-    if (apiKey) fetchDemoQuestions(apiKey).then(setDemoQuestions).catch(() => {})
-  }, [apiKey])
-
-  function unlock(key: string) {
-    sessionStorage.setItem(SESSION_KEY, key)
-    setApiKey(key)
-  }
-
-  function lock() {
-    sessionStorage.removeItem(SESSION_KEY)
-    setApiKey(null)
-    setResult(null)
-    setError(null)
-  }
-
-  if (!apiKey) return <PasswordGate onUnlock={unlock} />
+    fetchDemoQuestions().then(setDemoQuestions).catch(() => {})
+  }, [])
 
   async function submit(q: string) {
     if (!q.trim() || loading) return
@@ -69,10 +20,9 @@ export default function App() {
     setError(null)
     setResult(null)
     try {
-      setResult(await askLive(q, apiKey!))
+      setResult(await askLive(q))
     } catch (e) {
       if (!(e instanceof Error)) { setError('Unknown error'); return }
-      if (e.message === 'WRONG_PASSWORD') { lock(); return }
       if (e.message === 'RATE_LIMITED') {
         setError('The AI service is currently rate limited. Please wait a few minutes and try again.')
         return
@@ -94,7 +44,6 @@ export default function App() {
           <h1>NFL Analyst</h1>
           <p className="subtitle">Ask about quarterback performance from 1999 to 2025.</p>
         </div>
-        <button className="lock-btn" onClick={lock} title="Lock">&#x1F512;</button>
       </header>
 
       {demoQuestions.length > 0 && (
