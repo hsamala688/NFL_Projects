@@ -89,6 +89,23 @@ check(build_answers(2026, 13, 14, Path("unused"), ask=lambda q: refusal) is None
 mixed = build_answers(2026, 13, 14, Path("unused"),
                       ask=lambda q: refusal if "running backs" in q else {"answer": "ok", "evidence": EV})
 check(mixed is not None and len(mixed["answers"]) == len(QUESTIONS) - 1, "only the refusal is dropped")
+# The edge rejects all of answers.json if one response is over its 64 KiB
+# maxAnswerBytes, so an oversized answer must be dropped, not published.
+big_rows = [{"player": "x" * 200, "n": i} for i in range(400)]
+big = build_answers(2026, 13, 14, Path("unused"),
+                    ask=lambda q: {"answer": "ok", "evidence": [{"tool": "t", "query": "q", "rows": big_rows}]}
+                    if "wide receivers" in q else {"answer": "ok", "evidence": EV})
+check(big is not None and len(big["answers"]) == len(QUESTIONS) - 1, "an answer over the edge's size cap is dropped")
+# The size is measured as the edge sees it: each response's bytes inside the
+# file publish.py writes.
+import serving.precompute as precompute  # noqa: E402
+sized = {"answer": "ok", "evidence": [{"tool": "t", "query": "q", "rows": [{"a": i} for i in range(50)]}]}
+doc_text = json.dumps({"schema_version": 1, "season": 2026, "completed_week": 13,
+                       "answers": [{"question": "q", "response": sized}]}, indent=2)
+# The response runs from its key to just before the entry's closing brace.
+raw_response = doc_text[doc_text.index('"response": ') + len('"response": '):doc_text.rindex("\n    }\n  ]")]
+check(json.loads(raw_response) == sized and precompute._published_size(sized) == len(raw_response),
+      "_published_size matches the response's bytes in answers.json")
 check(all(any(ch.isdigit() for ch in q) for q in QUESTIONS), "every question names its season or week")
 check("week 14" in QUESTIONS[1] and "week 13" in QUESTIONS[3], "projections ask the upcoming week, results the completed one")
 
@@ -230,6 +247,39 @@ with tempfile.TemporaryDirectory() as tmp:
         check(week_context() == "", "week_context is empty, not an error, without a database")
     finally:
         tools._DB_PATH = saved
+
+# The live agent answers visitor text, so every turn must carry a model call
+# cap far below ADK's default of 500, or one question could spend the free
+# key's whole day.
+import asyncio  # noqa: E402
+
+import agent.respond as respond  # noqa: E402
+
+seen_configs = []
+
+
+class FakeRunner:
+    def __init__(self, **_kwargs):
+        class Sessions:
+            async def create_session(self, **_kw):
+                return type("S", (), {"id": "s"})()
+        self.session_service = Sessions()
+
+    async def run_async(self, **kwargs):
+        seen_configs.append(kwargs.get("run_config"))
+        return
+        yield  # an async generator that produces no events
+
+
+real_runner = respond.InMemoryRunner
+respond.InMemoryRunner = FakeRunner
+try:
+    asyncio.run(respond.ask_with_usage("q"))
+finally:
+    respond.InMemoryRunner = real_runner
+check(len(seen_configs) == 1 and seen_configs[0] is not None
+      and 0 < seen_configs[0].max_llm_calls == respond.MAX_MODEL_CALLS_PER_TURN <= 10,
+      "every agent turn runs with a small max_llm_calls")
 
 
 if failures:
