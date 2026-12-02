@@ -10,6 +10,7 @@ from typing import Any
 from dotenv import load_dotenv
 from pydantic import BaseModel
 import google.genai.types as genai_types
+from google.adk.agents.run_config import RunConfig
 from google.adk.runners import InMemoryRunner
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
@@ -91,6 +92,14 @@ def _evidence_for(tool_name: str, args: dict, result: Any) -> EvidenceRow | None
     return EvidenceRow(tool=tool_name, query=query, rows=result["rows"])
 
 
+# Model calls one turn of the agent may make. A question normally takes two
+# or three (precompute.py); ADK's own default is 500. The question is visitor
+# text on the portfolio's live path, so without a cap one question that talks
+# the model into calling tools in a loop could spend the free key's whole
+# daily quota (~20 calls), and the edge's 8 a day budget assumes it cannot.
+# Over the cap ADK raises, which reaches the caller as a failed question.
+MAX_MODEL_CALLS_PER_TURN = 6
+
 _NUDGE = (
     "Write your answer to my question now, using only the tool results above. "
     "End with the CONFIDENCE and CAVEATS lines."
@@ -134,6 +143,7 @@ async def ask_with_usage(question: str) -> tuple[AnalystResponse, dict[str, int]
             user_id="cli",
             session_id=session.id,
             new_message=msg,
+            run_config=RunConfig(max_llm_calls=MAX_MODEL_CALLS_PER_TURN),
         ):
             um = event.usage_metadata
             if um:

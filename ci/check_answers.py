@@ -248,6 +248,39 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         tools._DB_PATH = saved
 
+# The live agent answers visitor text, so every turn must carry a model call
+# cap far below ADK's default of 500, or one question could spend the free
+# key's whole day.
+import asyncio  # noqa: E402
+
+import agent.respond as respond  # noqa: E402
+
+seen_configs = []
+
+
+class FakeRunner:
+    def __init__(self, **_kwargs):
+        class Sessions:
+            async def create_session(self, **_kw):
+                return type("S", (), {"id": "s"})()
+        self.session_service = Sessions()
+
+    async def run_async(self, **kwargs):
+        seen_configs.append(kwargs.get("run_config"))
+        return
+        yield  # an async generator that produces no events
+
+
+real_runner = respond.InMemoryRunner
+respond.InMemoryRunner = FakeRunner
+try:
+    asyncio.run(respond.ask_with_usage("q"))
+finally:
+    respond.InMemoryRunner = real_runner
+check(len(seen_configs) == 1 and seen_configs[0] is not None
+      and 0 < seen_configs[0].max_llm_calls == respond.MAX_MODEL_CALLS_PER_TURN <= 10,
+      "every agent turn runs with a small max_llm_calls")
+
 
 if failures:
     print("FAIL")
