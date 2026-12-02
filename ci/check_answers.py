@@ -243,6 +243,21 @@ with tempfile.TemporaryDirectory() as tmp:
         line = week_context()
         check("season is 2026" in line and "week 12" in line and "week 13 of 2026" in line,
               f"week_context names the season, last played and upcoming week: {line!r}")
+        # ab_unplayed_week, 2026-12-02: asked for points in the upcoming week,
+        # the agent searched for results until the 6-call cap stopped it.
+        check("Week 13 has not been played" in line and "after week 12" in line,
+              f"week_context says the upcoming week has no results: {line!r}")
+
+        # An empty query_marts result must say what the data covers, so the
+        # model stops instead of rewording the query.
+        empty = tools.query_marts("SELECT week FROM mart_player_week WHERE season = 2026 AND week = 13")
+        note = empty.get("note", "")
+        check(empty["status"] == "success" and empty["rows"] == [], f"week 13 query is empty: {empty}")
+        check("through week 12 of the 2026" in note and "Week 13 of 2026 has not been played" in note
+              and "instead of querying again" in note,
+              f"an empty query_marts result explains the coverage: {note!r}")
+        found = tools.query_marts("SELECT week FROM mart_player_week WHERE season = 2026 AND week = 12")
+        check(found["rows"] and "note" not in found, f"a result with rows carries no note: {found}")
         tools._DB_PATH = Path(tmp) / "missing.duckdb"
         check(week_context() == "", "week_context is empty, not an error, without a database")
     finally:

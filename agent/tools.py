@@ -125,6 +125,13 @@ def query_marts(sql: str) -> dict:
                 timer.cancel()
             rows = [dict(zip(columns, row)) for row in fetched[:MAX_ROWS]]
             result = {"status": "success", "rows": rows}
+            if not rows:
+                # An empty success reads to the model as "my query was wrong",
+                # so it rewords and tries again. Asked for Ja'Marr Chase's
+                # points in week 13 before week 13 was played, it did that
+                # until the 6-call cap stopped it (eval ab_unplayed_week,
+                # 2026-12-02). Saying what the data covers ends the search.
+                result["note"] = _empty_result_note(con)
             if len(fetched) > MAX_ROWS:
                 result["truncated"] = True
                 result["note"] = (
@@ -263,6 +270,50 @@ def _as_int(value, name: str) -> int:
     if number != int(number):
         raise ValueError(f"{name} must be a whole number, got {value!r}.")
     return int(number)
+
+
+def data_coverage(con) -> dict | None:
+    """
+    What the data covers: the current season, its latest regular season week
+    with results, and the (season, week) fantasy_projection holds, if any.
+
+    The one place that reads it, so the week line sent with every question
+    (agent.respond.week_context) and the note on an empty query_marts result
+    can never disagree. None if the database cannot say.
+    """
+    try:
+        row = con.execute(
+            "SELECT season, max(week) FROM mart_player_week WHERE season_type = 'REG' "
+            "AND season = (SELECT max(season) FROM mart_player_week) GROUP BY season"
+        ).fetchone()
+    except duckdb.Error:
+        return None
+    if row is None:
+        return None
+    return {"season": row[0], "completed_week": row[1], "projected": _projection_week(con)}
+
+
+def _empty_result_note(con) -> str:
+    """The note on an empty query_marts result: what exists, and what to do."""
+    note = "No rows matched."
+    cov = data_coverage(con)
+    if cov is None:
+        return note
+    note += (
+        f" Results exist through week {cov['completed_week']} of the {cov['season']} "
+        "regular season."
+    )
+    if cov["projected"]:
+        season, week = cov["projected"]
+        note += (
+            f" Week {week} of {season} has not been played, so it has no results or stats;"
+            " it has projections only, in fantasy_projection."
+        )
+    note += (
+        " If the question needs results for a week or player that is not in the data,"
+        " say so plainly instead of querying again."
+    )
+    return note
 
 
 def _projection_week(con) -> tuple[int, int] | None:

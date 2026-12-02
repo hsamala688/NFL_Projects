@@ -57,16 +57,26 @@ def week_context() -> str:
         with duckdb.connect(
             str(tools._DB_PATH), read_only=True, config={"enable_external_access": False}
         ) as con:
-            season, completed = con.execute(
-                "SELECT season, max(week) FROM mart_player_week WHERE season_type = 'REG' "
-                "AND season = (SELECT max(season) FROM mart_player_week) GROUP BY season"
-            ).fetchone()
-            projected = tools._projection_week(con)
+            cov = tools.data_coverage(con)
     except Exception:  # noqa: BLE001 - context is a hint, never a reason to fail
         return ""
-    line = f"Data context: the current season is {season}. The latest regular season week with results is week {completed}."
-    if projected:
-        line += f" The upcoming week, which has projections, is week {projected[1]} of {projected[0]}."
+    if cov is None:
+        return ""
+    line = (
+        f"Data context: the current season is {cov['season']}. The latest regular season "
+        f"week with results is week {cov['completed_week']}."
+    )
+    if cov["projected"]:
+        season, week = cov["projected"]
+        # Said outright because the model did not infer it: asked for a
+        # player's points in this week, it searched for results until the
+        # call cap stopped it (eval ab_unplayed_week, 2026-12-02).
+        line += (
+            f" The upcoming week, which has projections, is week {week} of {season}. Week {week}"
+            " has not been played, so it has no results or stats: for it, give the projection"
+            " and call it projected, or say it has not been played yet. Do not search for"
+            f" results from any week after week {cov['completed_week']}."
+        )
     return line
 
 
