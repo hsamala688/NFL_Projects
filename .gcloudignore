@@ -30,3 +30,12 @@ CLUSTER-10C-Submission/
 .idea/
 .vscode/
 .DS_Store
+
+# Secrets. .gitignore keeps these out of git, but gcloud reads this file
+# instead of .gitignore for `--source .` uploads, so without these lines the
+# local .env files (the Gemini key) ride along into the Cloud Build bucket.
+# .dockerignore has the same rules; keep the two in step.
+.env
+.env.*
+**/.env
+**/.env.*

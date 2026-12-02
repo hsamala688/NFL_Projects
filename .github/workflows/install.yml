@@ -11,6 +11,12 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Read only. Nothing here pushes, comments or publishes, and without this
+# block the token gets whatever the repository default is, which can be
+# write-all.
+permissions:
+  contents: read
+
 concurrency:
   group: install-${{ github.ref }}
   cancel-in-progress: true

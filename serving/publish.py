@@ -299,6 +299,20 @@ def build_payload(
     }
 
 
+def to_json(obj: dict) -> str:
+    """
+    Serialize an artifact, refusing NaN and Infinity.
+
+    json.dumps writes a float NaN as the bare token NaN by default, which is
+    not JSON. The edge runs json.Valid over every payload and declines one
+    that fails, so a single NaN projection would publish "successfully" here
+    and then be silently ignored there, week after week, while the site kept
+    serving the previous run. Raising instead fails the run before the
+    pointer moves, which is the loud failure the rest of this file wants.
+    """
+    return json.dumps(obj, indent=2, allow_nan=False) + "\n"
+
+
 def write_local(
     payload: dict,
     out_dir: Path,
@@ -316,18 +330,18 @@ def write_local(
     run_dir.mkdir(parents=True, exist_ok=True)
 
     stats_path = run_dir / "stats.json"
-    stats_path.write_text(json.dumps(payload, indent=2) + "\n")
+    stats_path.write_text(to_json(payload))
 
     if serving_db is not None:
         shutil.copyfile(serving_db, run_dir / serving_db.name)
 
     if answers is not None:
-        (run_dir / ANSWERS_OBJECT).write_text(json.dumps(answers, indent=2) + "\n")
+        (run_dir / ANSWERS_OBJECT).write_text(to_json(answers))
 
     pointer_dir = out_dir / "latest"
     pointer_dir.mkdir(parents=True, exist_ok=True)
     pointer_path = pointer_dir / "manifest.json"
-    pointer_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    pointer_path.write_text(to_json(manifest))
 
     return stats_path, pointer_path
 
@@ -352,7 +366,7 @@ def publish_to_gcs(
     blob = bucket.blob(stats_object)
     blob.cache_control = "no-store"
     blob.upload_from_string(
-        json.dumps(payload, indent=2) + "\n", content_type="application/json"
+        to_json(payload), content_type="application/json"
     )
 
     # The agent pulls this at cold start (PLAN.md section 2 lists it in the run
@@ -372,7 +386,7 @@ def publish_to_gcs(
         answers_blob = bucket.blob(manifest["artifact_path"].strip("/") + "/" + ANSWERS_OBJECT)
         answers_blob.cache_control = "no-store"
         answers_blob.upload_from_string(
-            json.dumps(answers, indent=2) + "\n", content_type="application/json"
+            to_json(answers), content_type="application/json"
         )
 
     # Only now the pointer, and never cached: the edge polls it every 5 minutes
@@ -380,7 +394,7 @@ def publish_to_gcs(
     pointer = bucket.blob("latest/manifest.json")
     pointer.cache_control = "no-store"
     pointer.upload_from_string(
-        json.dumps(manifest, indent=2) + "\n", content_type="application/json"
+        to_json(manifest), content_type="application/json"
     )
 
     return f"gs://{bucket_name}/{stats_object}", f"gs://{bucket_name}/latest/manifest.json"
