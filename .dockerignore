@@ -22,6 +22,14 @@ nfl_analytics/target/
 nfl_analytics/logs/
 .prefect/
 
+# Secrets. backend/.env and the root .env hold local keys, and the Dockerfile
+# copies backend/ whole since Phase 6. On Cloud Run every secret arrives from
+# Secret Manager as an environment variable instead.
+.env
+**/.env
+.env.*
+**/.env.*
+
 # Not part of the batch pipeline.
 frontend/
 notebooks/

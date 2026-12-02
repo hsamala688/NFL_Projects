@@ -48,3 +48,14 @@ fastapi==0.136.3
 dbt-core==1.11.11
 dbt-duckdb==1.10.1
 google-cloud-storage==3.17.2
+
+# The agent, since Phase 6. One image runs the weekly Job and the nfl-agent
+# Cloud Run service (a different start command), and the Job's publish stage
+# pre-computes answers.json with the agent. A second image would sit over
+# Artifact Registry's 0.5 GB free tier. fastapi is pinned above already.
+google-adk==2.2.0
+google-genai==2.8.0
+sqlglot==30.11.0
+python-dotenv==1.2.2
+uvicorn==0.48.0
+pydantic==2.13.4

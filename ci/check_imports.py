@@ -34,6 +34,7 @@ IMPORT_MODULES = [
     "ingestion.load_duckdb",
     "serving.build_serving_db",
     "serving.publish",
+    "serving.precompute",
     "ml.train",
     "ml.predict",
     "ml.backtest",
@@ -48,6 +49,7 @@ IMPORT_MODULES = [
     "backend.config",
     "backend.cache",
     "backend.schemas",
+    "backend.serving_sync",
     "backend.main",
     "flows.nfl_pipeline",
 ]

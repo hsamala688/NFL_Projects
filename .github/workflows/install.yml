@@ -208,3 +208,10 @@ jobs:
             fi
             echo "ok: $pkg absent, as intended"
           done
+
+      - name: pre-computed answers and the agent's data sync
+        # Phase 6. answers.json must land before the manifest pointer, since
+        # the edge never re-reads a run whose pointer is unchanged; the
+        # pre-compute stage must never fail the run; and the agent service
+        # must load the run the manifest names and refuse any other path.
+        run: python ci/check_answers.py

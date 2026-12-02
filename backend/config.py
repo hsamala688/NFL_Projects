@@ -16,6 +16,6 @@ FRONTEND_ORIGINS: list[str] = [
     for o in os.getenv("FRONTEND_ORIGIN", "http://localhost:5173").split(",")
     if o.strip()
 ]
+# The portfolio edge's maxQuestionRunes matches this, so nothing it forwards
+# is refused here.
 MAX_QUESTION_LENGTH: int = 500
-# Set in backend/.env. If empty the live /ask endpoint rejects all requests.
-AGENT_API_KEY: str = os.getenv("AGENT_API_KEY", "")
