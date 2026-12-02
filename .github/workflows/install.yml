@@ -200,8 +200,13 @@ jobs:
         # prefect requires all four, so they arrive in the pipeline set whether
         # or not the backend is installed. That is a reason to reconsider
         # prefect, not a reason to fail this job.
+        #
+        # sqlglot and google.adk were on this list until Phase 6, when the
+        # agent moved into this image on purpose: the nfl-agent service runs
+        # it with a different start command, and publish.py pre-computes
+        # answers.json with it. The step below checks they import instead.
         run: |
-          for pkg in streamlit plotly matplotlib sqlglot google.adk; do
+          for pkg in streamlit plotly matplotlib; do
             if python -c "import $pkg" 2>/dev/null; then
               echo "FAIL: $pkg is installed from the pipeline set"
               exit 1
@@ -210,7 +215,11 @@ jobs:
           done
 
       - name: pre-computed answers and the agent's data sync
-        # Phase 6. answers.json must land before the manifest pointer, since
+        # Phase 6, in this job because both run from the pipeline image: the
+        # publish stage pre-computes, and nfl-agent is the same image. Checked
+        # with this job's pin set for the reason the job exists.
+        #
+        # answers.json must land before the manifest pointer, since
         # the edge never re-reads a run whose pointer is unchanged; the
         # pre-compute stage must never fail the run; and the agent service
         # must load the run the manifest names and refuse any other path.

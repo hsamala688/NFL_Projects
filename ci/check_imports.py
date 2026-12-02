@@ -95,8 +95,16 @@ PIPELINE_MODULES = [
     "ingestion.load_duckdb",
     "serving.build_serving_db",
     "serving.publish",
+    "serving.precompute",
     "ml.predict",
     "flows.nfl_pipeline",
+    # Since Phase 6 the image also runs the agent: publish.py pre-computes
+    # answers.json with it, and the nfl-agent service starts backend.main.
+    "agent.tools",
+    "agent.agent",
+    "agent.respond",
+    "backend.serving_sync",
+    "backend.main",
 ]
 
 
