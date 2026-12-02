@@ -41,7 +41,12 @@ INSTRUCTION = (
 
 root_agent = Agent(
     name="nfl_analyst",
-    model="gemini-2.5-flash-lite",
+    # gemini-3.5-flash-lite since 2026-12-02. On "who led the league in rushing
+    # yards in week 12", 2.5-flash-lite called rank_fantasy and reported 45.7
+    # fantasy points as yards; with a narrower rank_fantasy description it
+    # refused instead. 3.5-flash-lite, same prompt, wrote the SQL and said 205.
+    # Both are free tier on a key with no billing, so the switch costs nothing.
+    model="gemini-3.5-flash-lite",
     description="Answers NFL quarterback and fantasy football questions over the DuckDB marts.",
     instruction=INSTRUCTION,
     tools=[query_marts, get_definition, run_cpoe, rank_fantasy],
