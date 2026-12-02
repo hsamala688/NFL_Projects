@@ -77,7 +77,6 @@ COMPILE_ONLY = [
 # modules in IMPORT_MODULES already exercise. Doing I/O at import time is the
 # actual defect, and papering over it in CI would only hide that. Move it into
 # IMPORT_MODULES once the rendering sits behind a main() guard.
-SIDE_EFFECT_MODULES: list[str] = []
 
 
 # ── the subset the container image must be able to import ────────────────────
@@ -120,7 +119,7 @@ def main() -> int:
         compile_only: list[str] = []
         print(f"pipeline set: importing {len(to_import)} modules")
     else:
-        to_import = IMPORT_MODULES + SIDE_EFFECT_MODULES
+        to_import = list(IMPORT_MODULES)
         compile_only = list(COMPILE_ONLY)
         print(f"importing {len(to_import)} modules")
     for name in to_import:
