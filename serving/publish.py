@@ -457,7 +457,7 @@ def main() -> int:
     # the pointer. Opposite failure policy to everything above: this is
     # optional enrichment, so it can only ever cost the week its suggestions.
     try:
-        answers = build_answers(season, completed_week, args.serving_db)
+        answers = build_answers(season, completed_week, upcoming_week, args.serving_db)
     except Exception as exc:  # noqa: BLE001 - never fails the run
         print(f"  pre-compute failed, publishing without answers: {exc}")
         answers = None

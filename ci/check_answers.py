@@ -26,7 +26,10 @@ if str(REPO_ROOT) not in sys.path:
 import agent.tools as tools  # noqa: E402
 import backend.serving_sync as serving_sync  # noqa: E402
 import serving.publish as publish  # noqa: E402
-from serving.precompute import QUESTIONS, build_answers  # noqa: E402
+from serving.precompute import build_answers, questions  # noqa: E402
+
+QUESTIONS = questions(2026, 13, 14)
+EV = [{"tool": "rank_fantasy", "query": "q", "rows": [{"player": "x"}]}]
 
 failures: list[str] = []
 
@@ -42,7 +45,7 @@ class QuotaError(Exception):
 
 # ── build_answers ────────────────────────────────────────────────────────────
 
-doc = build_answers(2026, 13, Path("unused"), ask=lambda q: {"answer": f"A: {q}", "evidence": []})
+doc = build_answers(2026, 13, 14, Path("unused"), ask=lambda q: {"answer": f"A: {q}", "evidence": EV})
 check(doc is not None and len(doc["answers"]) == len(QUESTIONS), "every question answered")
 check(doc["schema_version"] == 1 and doc["season"] == 2026 and doc["completed_week"] == 13,
       "answers.json header matches the run")
@@ -55,10 +58,10 @@ def flaky(q):
     calls.append(q)
     if q == QUESTIONS[1]:
         raise RuntimeError("tool error")
-    return {"answer": "ok"}
+    return {"answer": "ok", "evidence": EV}
 
 
-doc = build_answers(2026, 13, Path("unused"), ask=flaky)
+doc = build_answers(2026, 13, 14, Path("unused"), ask=flaky)
 check(len(calls) == len(QUESTIONS), "a failed question does not stop the rest")
 check(doc is not None and len(doc["answers"]) == len(QUESTIONS) - 1, "a failed question is skipped")
 
@@ -69,18 +72,28 @@ def quota_after_first(q):
     calls.append(q)
     if len(calls) > 1:
         raise QuotaError("RESOURCE_EXHAUSTED")
-    return {"answer": "ok"}
+    return {"answer": "ok", "evidence": EV}
 
 
-doc = build_answers(2026, 13, Path("unused"), ask=quota_after_first)
+doc = build_answers(2026, 13, 14, Path("unused"), ask=quota_after_first)
 check(len(calls) == 2, f"a quota error stops early (made {len(calls)} calls)")
 check(doc is not None and len(doc["answers"]) == 1, "answers before the quota error are kept")
 
-check(build_answers(2026, 13, Path("unused"), ask=lambda q: {"answer": ""}) is None,
+check(build_answers(2026, 13, 14, Path("unused"), ask=lambda q: {"answer": ""}) is None,
       "empty answers publish nothing")
 
+# The 2026-12-01 failure: a refusal is a well-formed answer with no rows.
+refusal = {"answer": "I cannot determine next week. Please specify a week.", "evidence": []}
+check(build_answers(2026, 13, 14, Path("unused"), ask=lambda q: refusal) is None,
+      "a refusal with no evidence rows is never published")
+mixed = build_answers(2026, 13, 14, Path("unused"),
+                      ask=lambda q: refusal if "running backs" in q else {"answer": "ok", "evidence": EV})
+check(mixed is not None and len(mixed["answers"]) == len(QUESTIONS) - 1, "only the refusal is dropped")
+check(all(any(ch.isdigit() for ch in q) for q in QUESTIONS), "every question names its season or week")
+check("week 14" in QUESTIONS[1] and "week 13" in QUESTIONS[3], "projections ask the upcoming week, results the completed one")
+
 saved_key = os.environ.pop("GOOGLE_API_KEY", None)
-check(build_answers(2026, 13, Path("unused")) is None, "no GOOGLE_API_KEY means no answers")
+check(build_answers(2026, 13, 14, Path("unused")) is None, "no GOOGLE_API_KEY means no answers")
 if saved_key is not None:
     os.environ["GOOGLE_API_KEY"] = saved_key
 
@@ -185,6 +198,38 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         serving_sync.tempfile.tempdir = None
         tools._DB_PATH = original_db_path
+
+
+# ── the 2026-12-01 agent fixes ───────────────────────────────────────────────
+
+import duckdb  # noqa: E402
+
+from agent.respond import week_context  # noqa: E402
+
+# run_cpoe compared a string season to 2006 outside its try and crashed the
+# whole answer. Both of these return before touching the database.
+check(tools.run_cpoe("1999")["status"] == "error", 'run_cpoe("1999") returns an error, not a TypeError')
+check(tools.run_cpoe("abc")["status"] == "error", 'run_cpoe("abc") returns an error')
+
+# The week line the agent gets with every question, read from serving.duckdb.
+with tempfile.TemporaryDirectory() as tmp:
+    db = Path(tmp) / "serving.duckdb"
+    con = duckdb.connect(str(db))
+    con.execute("CREATE TABLE mart_player_week (season INTEGER, week INTEGER, season_type VARCHAR)")
+    con.execute("INSERT INTO mart_player_week VALUES (2025, 18, 'REG'), (2026, 11, 'REG'), (2026, 12, 'REG')")
+    con.execute("CREATE TABLE fantasy_projection (season INTEGER, week INTEGER)")
+    con.execute("INSERT INTO fantasy_projection VALUES (2026, 13), (2026, 13)")
+    con.close()
+    saved = tools._DB_PATH
+    try:
+        tools._DB_PATH = db
+        line = week_context()
+        check("season is 2026" in line and "week 12" in line and "week 13 of 2026" in line,
+              f"week_context names the season, last played and upcoming week: {line!r}")
+        tools._DB_PATH = Path(tmp) / "missing.duckdb"
+        check(week_context() == "", "week_context is empty, not an error, without a database")
+    finally:
+        tools._DB_PATH = saved
 
 
 if failures:

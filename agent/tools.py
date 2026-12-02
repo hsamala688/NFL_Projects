@@ -143,6 +143,13 @@ def run_cpoe(season: int = 2025) -> dict:
     an abbreviated display name that is neither unique nor stable across seasons.
     Returns status plus rows, or an error message.
     """
+    # The model sends "2026" as often as 2026. Comparing the string to 2006
+    # raised a TypeError outside the try below, which crashed the whole answer
+    # instead of returning an error the model could read (2026-12-01 run).
+    try:
+        season = _as_int(season, "season")
+    except ValueError as e:
+        return {"status": "error", "error_message": str(e)}
     if season < 2006:
         return {
             "status": "error",
