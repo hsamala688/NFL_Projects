@@ -18,11 +18,23 @@ questions, so this list is kept short. Each question costs two to three calls.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from pathlib import Path
 from typing import Callable
 
 ANSWERS_SCHEMA_VERSION = 1
+
+# The portfolio edge's maxAnswerBytes (server/answers.go). It rejects the
+# WHOLE answers.json if any one response is larger, so an oversized answer is
+# dropped here instead of costing the week every suggestion.
+MAX_ANSWER_BYTES = 64 * 1024
+
+# publish.py writes answers.json with json.dumps(indent=2), and the edge
+# measures each response as the bytes it occupies in that file. A response
+# sits three levels deep (document, answers list, entry), so every line after
+# its first carries this many more spaces than a standalone indent=2 dump.
+_NESTED_INDENT = 3 * 2
 
 # One per tool path the agent has, so the suggestions show what it can do.
 #
@@ -50,6 +62,12 @@ def _has_evidence(response: dict) -> bool:
     the questions above is answered from rows, so no rows means no answer.
     """
     return any(e.get("rows") for e in response.get("evidence") or [])
+
+
+def _published_size(response: dict) -> int:
+    """Bytes the response will occupy inside answers.json, as the edge counts them."""
+    text = json.dumps(response, indent=2)
+    return len(text.encode()) + _NESTED_INDENT * text.count("\n")
 
 
 def _is_quota_error(exc: Exception) -> bool:
@@ -113,6 +131,11 @@ def build_answers(
         if not _has_evidence(response):
             print(f"  pre-compute answer for {question!r} has no evidence rows, skipping: "
                   f"{str(response.get('answer'))[:120]!r}")
+            continue
+        size = _published_size(response)
+        if size > MAX_ANSWER_BYTES:
+            print(f"  pre-compute answer for {question!r} is {size} bytes, over the edge's "
+                  f"{MAX_ANSWER_BYTES}, skipping")
             continue
         answers.append({"question": question, "response": response})
 
