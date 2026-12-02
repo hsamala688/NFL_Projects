@@ -1,11 +1,12 @@
 # NFL Analytics Pipeline
 
-An NFL analytics platform in three layers: a data pipeline, an ML layer, and an AI agent. Play-by-play and weekly player stats flow through DuckDB and dbt, XGBoost models produce situation-adjusted CPOE rankings and weekly fantasy projections, and an ADK agent answers questions about all of it in plain English. A Cloud Run Job runs the whole thing every Tuesday and publishes artifacts the portfolio site reads.
+An NFL analytics platform in three layers: a data pipeline, an ML layer, and an AI agent. Play-by-play and weekly player stats flow through DuckDB and dbt, XGBoost models produce situation-adjusted CPOE rankings and weekly fantasy projections, and an ADK agent answers questions about all of it in plain English. A Cloud Run Job runs the whole thing every Tuesday and publishes artifacts the portfolio site reads, and the same image runs the agent as a private Cloud Run service the site calls for live answers.
 
 ```
 nflreadpy -> Parquet -> DuckDB -> dbt -> serving.duckdb -> XGBoost -> stats.json -> Cloud Storage
                                               |
-                                              +-> ADK agent -> FastAPI + React
+                                              +-> ADK agent -> answers.json (pre-computed each Tuesday)
+                                              |             -> FastAPI: nfl-agent service, local React app
                                               +-> Streamlit dashboard
 ```
 
@@ -24,7 +25,7 @@ The original thesis: raw completion percentage misleads because QBs face differe
 | Orchestration | Prefect, run as a one-shot CLI | Cloud Scheduler owns the schedule |
 | ML | XGBoost, scikit-learn | Completion model with a logistic baseline; fantasy model |
 | Agent | Google ADK, `gemini-2.5-flash-lite` | Text-to-SQL with the models exposed as tools |
-| Backend / frontend | FastAPI, React + TypeScript | Web app for the agent |
+| Backend / frontend | FastAPI, React + TypeScript | The agent's HTTP service, and a local web app |
 | Dashboard | Streamlit, Plotly | QB analytics |
 
 ---
@@ -37,17 +38,17 @@ NFL-Projects/
 ├── nfl_analytics/    # dbt project: staging/, intermediate/, marts/, tests/
 ├── flows/
 │   └── nfl_pipeline.py   # the weekly flow
-├── serving/          # build_serving_db.py, publish.py
+├── serving/          # build_serving_db.py, publish.py, precompute.py
 ├── ml/
 │   ├── train.py, predict.py   # CPOE completion model (xgb_model.json)
 │   ├── backtest.py            # walk-forward harness and baselines
 │   ├── fantasy_model.py       # fantasy projections
 │   └── fantasy/               # saved fantasy heads + metadata.json
 ├── agent/            # agent.py, tools.py, semantic_layer.py, respond.py, eval/
-├── backend/          # FastAPI app wrapping the agent
+├── backend/          # FastAPI app wrapping the agent, serving_sync.py
 ├── frontend/         # React + TypeScript web app
 ├── dashboard/app.py  # Streamlit dashboard
-├── ci/               # import, backtest, projection table and agent tool checks
+├── ci/               # import, backtest, projection table, agent tool and answers checks
 ├── db/               # nfl.duckdb, serving.duckdb (gitignored)
 └── data/raw/         # Parquet (gitignored)
 ```
@@ -119,7 +120,7 @@ pull_pbp -> pull_player_stats -> pull_schedules -> load_duckdb -> dbt_run -> dbt
 
 - `build_serving_db` materializes the marts into `db/serving.duckdb` as real tables. The agent connects with `enable_external_access=False`, so it can't read parquet-backed views.
 - `snapshot_sleeper` saves a weekly Sleeper trending snapshot. Sleeper only keeps 168 hours of history, so this collects it for a future experiment. It never fails the run.
-- `publish` computes projections, writes them to a `fantasy_projection` table in `serving.duckdb` and into `stats.json`, uploads both, and writes `latest/manifest.json` last so a run is atomic for readers. Any failure here aborts loudly, and the previous week keeps serving.
+- `publish` computes projections, writes them to a `fantasy_projection` table in `serving.duckdb` and into `stats.json`, then has the agent answer four fixed questions into `answers.json` (`serving/precompute.py`). It uploads everything and writes `latest/manifest.json` last so a run is atomic for readers. A projection failure aborts loudly and the previous week keeps serving. The pre-compute step is the opposite: it never fails the run, and an answer with no evidence rows (a refusal) is left out.
 
 ### Deploying the weekly job
 
@@ -139,13 +140,15 @@ gcloud projects add-iam-policy-binding project-4deae3fb-b926-4774-984 --member=s
 gcloud projects add-iam-policy-binding project-4deae3fb-b926-4774-984 --member=serviceAccount:973876955634-compute@developer.gserviceaccount.com --role=roles/serviceusage.serviceUsageConsumer
 ```
 
-Build and deploy (also how you redeploy after merging pipeline changes):
+Build and deploy (also how you redeploy after merging pipeline changes; redeploy `nfl-agent` from the same digest too, see [Agent service](#agent-service)):
 
 ```bash
 gcloud builds submit --tag us-central1-docker.pkg.dev/project-4deae3fb-b926-4774-984/portfolio/nfl-pipeline:latest .
 
-gcloud run jobs deploy nfl-pipeline --image us-central1-docker.pkg.dev/project-4deae3fb-b926-4774-984/portfolio/nfl-pipeline@$(gcloud artifacts docker images describe us-central1-docker.pkg.dev/project-4deae3fb-b926-4774-984/portfolio/nfl-pipeline:latest --format='value(image_summary.digest)') --region=us-central1 --service-account=pipeline-runtime@project-4deae3fb-b926-4774-984.iam.gserviceaccount.com --set-env-vars=ARTIFACT_BUCKET=nfl-artifacts-973876955634,GIT_SHA=$(git rev-parse --short HEAD) --memory=8Gi --cpu=2 --task-timeout=3600 --max-retries=1
+gcloud run jobs deploy nfl-pipeline --image us-central1-docker.pkg.dev/project-4deae3fb-b926-4774-984/portfolio/nfl-pipeline@$(gcloud artifacts docker images describe us-central1-docker.pkg.dev/project-4deae3fb-b926-4774-984/portfolio/nfl-pipeline:latest --format='value(image_summary.digest)') --region=us-central1 --service-account=pipeline-runtime@project-4deae3fb-b926-4774-984.iam.gserviceaccount.com --set-env-vars=ARTIFACT_BUCKET=nfl-artifacts-973876955634,GIT_SHA=$(git rev-parse --short HEAD) --update-secrets=GOOGLE_API_KEY=gemini-api-key:latest --memory=8Gi --cpu=2 --task-timeout=3600 --max-retries=1
 ```
+
+`gemini-api-key` is the free-tier AI Studio key in Secret Manager, readable by `pipeline-runtime`. Without it the run still publishes, just with no `answers.json`.
 
 Why it looks like this:
 
@@ -205,7 +208,7 @@ A Google ADK agent writes validated SQL over `serving.duckdb`, guided by `agent/
 
 The product judgment is tool choice. "Who's the most accurate QB" is really a CPOE question, and a naive bot answers with raw completion % and is confidently wrong. Every answer is a structured object: answer, evidence rows, tool calls, confidence, caveats. Evidence is captured from tool execution, not self-reported, so every number traces to a row.
 
-The agent runs on the AI Studio free tier (about 20 requests a day per model), with `GOOGLE_API_KEY` in a gitignored root `.env`.
+The agent runs on the AI Studio free tier (about 20 requests a day per model, so roughly 10 questions), with `GOOGLE_API_KEY` in a gitignored root `.env` locally and in Secret Manager in the cloud. The project behind the key has no billing linked, so going over the cap gets a 429, not a bill.
 
 ### Eval
 `agent/eval/` is a golden set scored on tool choice, grounding (every number in the answer appears in the evidence) and abstention. Expected values are computed from `serving.duckdb` at run time so they don't go stale.
@@ -217,8 +220,27 @@ python -m agent.eval.run_eval --runs 1 --only <ids>  # live run, results saved p
 
 The pre-change agent is tagged `phase5-baseline`.
 
-### Web app
-FastAPI wraps the agent and a React + TypeScript frontend consumes it. The public path serves cached demo answers with no LLM calls; the live agent is behind an API key.
+### Agent service
+`backend/main.py` is a FastAPI app: `POST /ask` runs the agent live, and `/demo/questions` and `/demo/ask` serve cached answers with no LLM calls. Locally it runs with `uvicorn backend.main:app` and the React app in `frontend/` talks to it.
+
+In production it's the `nfl-agent` Cloud Run service, running the pipeline image with a different start command. There's no API key: it's deployed `--no-allow-unauthenticated` with `roles/run.invoker` granted only to the portfolio edge's service account, so Google checks the edge's ID token before a request reaches Python. `backend/serving_sync.py` pulls the `serving.duckdb` that `latest/manifest.json` points at into `/tmp` on cold start, and re-checks on a request at most every 5 minutes (never from a background thread, since a throttled Cloud Run instance gets no CPU between requests).
+
+```bash
+# one-time: its own identity, read-only on the bucket, and only the edge may call it
+gcloud iam service-accounts create agent-runtime --display-name="nfl-agent runtime" --project=project-4deae3fb-b926-4774-984
+gcloud storage buckets add-iam-policy-binding gs://nfl-artifacts-973876955634 --member=serviceAccount:agent-runtime@project-4deae3fb-b926-4774-984.iam.gserviceaccount.com --role=roles/storage.objectViewer
+gcloud secrets add-iam-policy-binding gemini-api-key --project=project-4deae3fb-b926-4774-984 --member=serviceAccount:agent-runtime@project-4deae3fb-b926-4774-984.iam.gserviceaccount.com --role=roles/secretmanager.secretAccessor
+
+gcloud run deploy nfl-agent --project=project-4deae3fb-b926-4774-984 --region=us-central1 \
+  --image=us-central1-docker.pkg.dev/project-4deae3fb-b926-4774-984/portfolio/nfl-pipeline@sha256:<same digest as the job> \
+  --service-account=agent-runtime@project-4deae3fb-b926-4774-984.iam.gserviceaccount.com \
+  --no-allow-unauthenticated --ingress=all --min-instances=0 --max-instances=1 --memory=512Mi --cpu=1 --concurrency=4 \
+  --command=uvicorn --args=backend.main:app,--host=0.0.0.0,--port=8080 --port=8080 \
+  --set-env-vars=ARTIFACT_BUCKET=nfl-artifacts-973876955634 --set-secrets=GOOGLE_API_KEY=gemini-api-key:latest
+gcloud run services add-iam-policy-binding nfl-agent --project=project-4deae3fb-b926-4774-984 --region=us-central1 --member=serviceAccount:edge-runtime@project-4deae3fb-b926-4774-984.iam.gserviceaccount.com --role=roles/run.invoker
+```
+
+One image instead of two because a second one would push Artifact Registry over its 0.5 GB free tier. Rate limits, the answer cache and the off switch all live in the portfolio's Go edge, not here.
 
 ---
 
