@@ -11,19 +11,6 @@ export async function fetchDemoQuestions(): Promise<string[]> {
   return res.json() as Promise<string[]>
 }
 
-export async function askDemo(question: string): Promise<AnalystResponse> {
-  const res = await fetch(`${API_BASE}/demo/ask`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ question }),
-  })
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({})) as { detail?: string }
-    throw new Error(data.detail ?? `HTTP ${res.status}`)
-  }
-  return res.json() as Promise<AnalystResponse>
-}
-
 export async function askLive(question: string): Promise<AnalystResponse> {
   const res = await fetch(`${API_BASE}/ask`, {
     method: 'POST',

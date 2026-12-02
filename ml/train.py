@@ -1,6 +1,5 @@
 import duckdb
 import pandas as pd
-import numpy as np
 from pathlib import Path
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import log_loss, roc_auc_score

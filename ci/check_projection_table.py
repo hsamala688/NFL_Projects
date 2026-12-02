@@ -9,6 +9,8 @@ rerun replaces rather than appends, and a failed write leaves the previous
 table instead of an empty one. Builds its own DuckDB in a temp directory, so
 it needs neither data/raw/ nor db/.
 """
+import json
+import math
 import sys
 import tempfile
 from pathlib import Path
@@ -23,6 +25,8 @@ from serving.publish import (  # noqa: E402
     POSITIONS,
     PROJECTION_SCHEMA,
     PROJECTION_TABLE,
+    to_json,
+    write_local,
     write_projection_table,
 )
 
@@ -114,6 +118,24 @@ def main() -> int:
               len(rows) == 12 and {r["week"] for r in rows} == {14},
               f"{len(rows)} rows, weeks {sorted({r['week'] for r in rows})}")
         con.close()
+
+    print("artifact JSON")
+    check("an ordinary payload round trips", json.loads(to_json({"a": 1.5})) == {"a": 1.5})
+    for bad in (math.nan, math.inf):
+        try:
+            to_json({"floor": bad})
+            raised = False
+        except ValueError:
+            raised = True
+        check(f"a {bad} value raises instead of writing invalid JSON", raised)
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        payload = {"manifest": {"artifact_path": "runs/2026-w12/"}, "fantasy_projections": {"QB": [{"floor": math.nan}]}}
+        try:
+            write_local(payload, out)
+        except ValueError:
+            pass
+        check("a NaN payload never moves the pointer", not (out / "latest" / "manifest.json").exists())
 
     print()
     if failures:
